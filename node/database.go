@@ -21,6 +21,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/ethdb/ethcache"
 	"github.com/ethereum/go-ethereum/ethdb/leveldb"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/ethereum/go-ethereum/log"
@@ -39,6 +40,7 @@ type DatabaseOptions struct {
 	Cache            int    // the capacity(in megabytes) of the data caching
 	Handles          int    // number of files to be open simultaneously
 	ReadOnly         bool   // if true, no writes can be performed
+	EthCache         ethcache.Config
 }
 
 type internalOpenOptions struct {
@@ -57,6 +59,11 @@ func openDatabase(o internalOpenOptions) (ethdb.Database, error) {
 	if err != nil {
 		return nil, err
 	}
+	kvdb, err = wrapKeyValueDatabase(kvdb, o.EthCache, o.MetricsNamespace)
+	if err != nil {
+		kvdb.Close()
+		return nil, err
+	}
 	opts := rawdb.OpenOptions{
 		Ancient:          o.AncientsDirectory,
 		Era:              o.EraDirectory,
@@ -69,6 +76,21 @@ func openDatabase(o internalOpenOptions) (ethdb.Database, error) {
 		return nil, err
 	}
 	return frdb, nil
+}
+
+func wrapKeyValueDatabase(kvdb ethdb.KeyValueStore, config ethcache.Config, namespace string) (ethdb.KeyValueStore, error) {
+	if err := config.Validate(); err != nil {
+		return kvdb, fmt.Errorf("invalid EthCache config: %w", err)
+	}
+	if !config.Enabled() {
+		return kvdb, nil
+	}
+	store, err := ethcache.NewStore(kvdb, config, namespace)
+	if err != nil {
+		return kvdb, err
+	}
+	log.Info("Enabled EthCache", "mode", config.Mode, "capacity", config.CapacityBytes, "thresholds", config.Thresholds, "ttl", config.Level1TTL, "writeAdmission", config.WriteAdmission)
+	return store, nil
 }
 
 // openKeyValueDatabase opens a disk-based key-value database, e.g. leveldb or pebble.

@@ -703,7 +703,13 @@ func (n *Node) OpenDatabaseWithOptions(name string, opt DatabaseOptions) (ethdb.
 	var db ethdb.Database
 	var err error
 	if n.config.DataDir == "" {
-		db, _ = rawdb.Open(memorydb.New(), rawdb.OpenOptions{
+		var kvdb ethdb.KeyValueStore = memorydb.New()
+		kvdb, err = wrapKeyValueDatabase(kvdb, opt.EthCache, opt.MetricsNamespace)
+		if err != nil {
+			kvdb.Close()
+			return nil, err
+		}
+		db, _ = rawdb.Open(kvdb, rawdb.OpenOptions{
 			MetricsNamespace: opt.MetricsNamespace,
 			ReadOnly:         opt.ReadOnly,
 		})

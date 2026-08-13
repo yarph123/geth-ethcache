@@ -32,6 +32,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/txpool/legacypool"
 	"github.com/ethereum/go-ethereum/eth/gasprice"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/ethdb/ethcache"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/miner"
 	"github.com/ethereum/go-ethereum/params"
@@ -62,6 +63,7 @@ var Defaults = Config{
 	NodeFullValueCheckpoint: pathdb.Defaults.FullValueCheckpoint,
 	BinTrieGroupDepth:       triedb.DefaultBinTrieGroupDepth,
 	DatabaseCache:           2048,
+	EthCache:                ethcache.DefaultConfig,
 	TrieCleanCache:          614,
 	TrieDirtyCache:          1024,
 	SnapshotCache:           409,
@@ -149,6 +151,7 @@ type Config struct {
 	DatabaseCache      int
 	DatabaseFreezer    string
 	DatabaseEra        string
+	EthCache           ethcache.Config
 
 	TrieCleanCache int
 	TrieDirtyCache int

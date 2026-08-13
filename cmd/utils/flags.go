@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -54,6 +55,7 @@ import (
 	"github.com/ethereum/go-ethereum/eth/syncer"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/ethdb/ethcache"
 	"github.com/ethereum/go-ethereum/ethdb/remotedb"
 	"github.com/ethereum/go-ethereum/ethstats"
 	"github.com/ethereum/go-ethereum/graphql"
@@ -520,6 +522,36 @@ var (
 		Name:     "cache.database",
 		Usage:    "Percentage of cache memory allowance to use for database io",
 		Value:    50,
+		Category: flags.PerfCategory,
+	}
+	EthCacheModeFlag = &cli.StringFlag{
+		Name:     "cache.ethcache.mode",
+		Usage:    "EthCache mode: disabled, shadow, or serve",
+		Value:    string(ethcache.DefaultConfig.Mode),
+		Category: flags.PerfCategory,
+	}
+	EthCacheCapacityFlag = &cli.Int64Flag{
+		Name:     "cache.ethcache",
+		Usage:    "Megabytes of additional memory allocated to EthCache",
+		Value:    0,
+		Category: flags.PerfCategory,
+	}
+	EthCacheThresholdsFlag = &cli.StringFlag{
+		Name:     "cache.ethcache.thresholds",
+		Usage:    "Strictly increasing EthCache frequency thresholds starting at 1",
+		Value:    "1,3",
+		Category: flags.PerfCategory,
+	}
+	EthCacheTTLFlag = &cli.Uint64Flag{
+		Name:     "cache.ethcache.ttl",
+		Usage:    "Level-1 EthCache demotion TTL measured in Get operations (0 disables)",
+		Value:    0,
+		Category: flags.PerfCategory,
+	}
+	EthCacheWriteAdmissionFlag = &cli.StringFlag{
+		Name:     "cache.ethcache.write-admission",
+		Usage:    "EthCache write admission: all, update-only, or invalidate",
+		Value:    string(ethcache.DefaultConfig.WriteAdmission),
 		Category: flags.PerfCategory,
 	}
 	CacheTrieFlag = &cli.IntFlag{
@@ -1174,6 +1206,11 @@ var (
 		DBEngineFlag,
 		StateSchemeFlag,
 		HttpHeaderFlag,
+		EthCacheModeFlag,
+		EthCacheCapacityFlag,
+		EthCacheThresholdsFlag,
+		EthCacheTTLFlag,
+		EthCacheWriteAdmissionFlag,
 	}
 )
 
@@ -1754,6 +1791,43 @@ func setRequiredBlocks(ctx *cli.Context, cfg *ethconfig.Config) {
 	}
 }
 
+// SetEthCacheConfig applies EthCache CLI flags and validates the resulting config.
+func SetEthCacheConfig(ctx *cli.Context, cfg *ethcache.Config) {
+	if ctx.IsSet(EthCacheModeFlag.Name) {
+		cfg.Mode = ethcache.Mode(ctx.String(EthCacheModeFlag.Name))
+	}
+	if ctx.IsSet(EthCacheCapacityFlag.Name) {
+		capacityMB := ctx.Int64(EthCacheCapacityFlag.Name)
+		if capacityMB < 0 || capacityMB > math.MaxInt64/(1024*1024) {
+			Fatalf("Invalid --%s value %d", EthCacheCapacityFlag.Name, capacityMB)
+		}
+		cfg.CapacityBytes = capacityMB * 1024 * 1024
+	}
+	if ctx.IsSet(EthCacheThresholdsFlag.Name) {
+		thresholds, err := ethcache.ParseThresholds(ctx.String(EthCacheThresholdsFlag.Name))
+		if err != nil {
+			Fatalf("Invalid --%s: %v", EthCacheThresholdsFlag.Name, err)
+		}
+		cfg.Thresholds = thresholds
+	}
+	if ctx.IsSet(EthCacheTTLFlag.Name) {
+		cfg.Level1TTL = ctx.Uint64(EthCacheTTLFlag.Name)
+	}
+	if ctx.IsSet(EthCacheWriteAdmissionFlag.Name) {
+		cfg.WriteAdmission = ethcache.WriteAdmissionMode(ctx.String(EthCacheWriteAdmissionFlag.Name))
+	}
+	if err := cfg.Validate(); err != nil {
+		Fatalf("Invalid EthCache configuration: %v", err)
+	}
+}
+
+// MakeEthCacheConfig creates the CLI-only config used by offline database commands.
+func MakeEthCacheConfig(ctx *cli.Context) ethcache.Config {
+	config := ethcache.DefaultConfig
+	SetEthCacheConfig(ctx, &config)
+	return config
+}
+
 // SetEthConfig applies eth-related command line flags to the config.
 func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 	// Avoid conflicting network flags
@@ -1767,6 +1841,7 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 	setBlobPool(ctx, &cfg.BlobPool)
 	setMiner(ctx, &cfg.Miner)
 	setRequiredBlocks(ctx, cfg)
+	SetEthCacheConfig(ctx, &cfg.EthCache)
 
 	// Cap the cache allowance and tune the garbage collector against
 	// the effective memory limit (cgroup-imposed when running in a
@@ -2379,6 +2454,7 @@ func MakeChainDatabase(ctx *cli.Context, stack *node.Node, readonly bool) ethdb.
 			AncientsDirectory: ctx.String(AncientFlag.Name),
 			MetricsNamespace:  "eth/db/chaindata/",
 			EraDirectory:      ctx.String(EraFlag.Name),
+			EthCache:          MakeEthCacheConfig(ctx),
 		}
 		chainDb, err = stack.OpenDatabaseWithOptions("chaindata", options)
 	}
