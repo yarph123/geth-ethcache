@@ -38,11 +38,12 @@ var defaultThresholds = []uint64{1, 3}
 
 // Config contains the settings for an EthCache store.
 type Config struct {
-	Mode           Mode
-	CapacityBytes  int64
-	Thresholds     []uint64
-	Level1TTL      uint64
-	WriteAdmission WriteAdmissionMode
+	Mode               Mode
+	CapacityBytes      int64
+	Thresholds         []uint64
+	Level1TTL          uint64
+	WriteAdmission     WriteAdmissionMode
+	ReplaceUpperCaches bool
 }
 
 // DefaultConfig disables EthCache while retaining reproducible policy defaults.
@@ -59,6 +60,39 @@ func (c Config) Enabled() bool {
 
 // Validate checks configuration invariants without silently rewriting inputs.
 func (c Config) Validate() error {
+	return c.validate(false)
+}
+
+// ValidateForStartup checks configuration that may still need its capacity
+// derived from the upper caches it replaces.
+func (c Config) ValidateForStartup() error {
+	return c.validate(true)
+}
+
+// ResolveUpperCacheCapacity returns a strict serving configuration using the
+// byte budget released by the upper caches. An explicit EthCache capacity is
+// rejected so replacement experiments cannot accidentally increase memory.
+func (c Config) ResolveUpperCacheCapacity(capacityBytes int64) (Config, error) {
+	if !c.ReplaceUpperCaches {
+		return Config{}, fmt.Errorf("upper-cache replacement is not enabled")
+	}
+	if err := c.ValidateForStartup(); err != nil {
+		return Config{}, err
+	}
+	if c.CapacityBytes != 0 {
+		return Config{}, fmt.Errorf("upper-cache replacement derives EthCache capacity; explicit EthCache capacity must be zero")
+	}
+	if capacityBytes <= 0 {
+		return Config{}, fmt.Errorf("upper-cache replacement requires positive derived capacity")
+	}
+	c.CapacityBytes = capacityBytes
+	if err := c.Validate(); err != nil {
+		return Config{}, err
+	}
+	return c, nil
+}
+
+func (c Config) validate(allowUnresolvedReplacement bool) error {
 	mode := c.mode()
 	switch mode {
 	case ModeDisabled:
@@ -66,7 +100,7 @@ func (c Config) Validate() error {
 			return fmt.Errorf("disabled mode requires zero capacity")
 		}
 	case ModeShadow, ModeServe:
-		if c.CapacityBytes <= 0 {
+		if c.CapacityBytes <= 0 && !(allowUnresolvedReplacement && c.ReplaceUpperCaches) {
 			return fmt.Errorf("%s mode requires positive capacity", mode)
 		}
 	default:
@@ -74,6 +108,9 @@ func (c Config) Validate() error {
 	}
 	if c.CapacityBytes < 0 {
 		return fmt.Errorf("capacity cannot be negative")
+	}
+	if c.ReplaceUpperCaches && mode != ModeServe {
+		return fmt.Errorf("upper-cache replacement requires serve mode")
 	}
 	thresholds := c.thresholds()
 	if thresholds[0] != 1 {

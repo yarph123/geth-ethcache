@@ -42,6 +42,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/txpool/blobpool"
 	"github.com/ethereum/go-ethereum/core/txpool/legacypool"
 	"github.com/ethereum/go-ethereum/core/vm"
@@ -534,6 +535,11 @@ var (
 		Name:     "cache.ethcache",
 		Usage:    "Megabytes of additional memory allocated to EthCache",
 		Value:    0,
+		Category: flags.PerfCategory,
+	}
+	EthCacheReplaceUpperFlag = &cli.BoolFlag{
+		Name:     "cache.ethcache.replace-upper",
+		Usage:    "Replace PathDB clean trie/state and contract-code caches with an equally sized EthCache (serve mode only)",
 		Category: flags.PerfCategory,
 	}
 	EthCacheThresholdsFlag = &cli.StringFlag{
@@ -1208,6 +1214,7 @@ var (
 		HttpHeaderFlag,
 		EthCacheModeFlag,
 		EthCacheCapacityFlag,
+		EthCacheReplaceUpperFlag,
 		EthCacheThresholdsFlag,
 		EthCacheTTLFlag,
 		EthCacheWriteAdmissionFlag,
@@ -1803,6 +1810,9 @@ func SetEthCacheConfig(ctx *cli.Context, cfg *ethcache.Config) {
 		}
 		cfg.CapacityBytes = capacityMB * 1024 * 1024
 	}
+	if ctx.IsSet(EthCacheReplaceUpperFlag.Name) {
+		cfg.ReplaceUpperCaches = ctx.Bool(EthCacheReplaceUpperFlag.Name)
+	}
 	if ctx.IsSet(EthCacheThresholdsFlag.Name) {
 		thresholds, err := ethcache.ParseThresholds(ctx.String(EthCacheThresholdsFlag.Name))
 		if err != nil {
@@ -1816,7 +1826,7 @@ func SetEthCacheConfig(ctx *cli.Context, cfg *ethcache.Config) {
 	if ctx.IsSet(EthCacheWriteAdmissionFlag.Name) {
 		cfg.WriteAdmission = ethcache.WriteAdmissionMode(ctx.String(EthCacheWriteAdmissionFlag.Name))
 	}
-	if err := cfg.Validate(); err != nil {
+	if err := cfg.ValidateForStartup(); err != nil {
 		Fatalf("Invalid EthCache configuration: %v", err)
 	}
 }
@@ -1825,7 +1835,33 @@ func SetEthCacheConfig(ctx *cli.Context, cfg *ethcache.Config) {
 func MakeEthCacheConfig(ctx *cli.Context) ethcache.Config {
 	config := ethcache.DefaultConfig
 	SetEthCacheConfig(ctx, &config)
+	if config.ReplaceUpperCaches {
+		trieClean, stateClean := makeUpperCleanCacheLimits(ctx)
+		cleanMiB := int64(trieClean) + int64(stateClean)
+		if cleanMiB > (math.MaxInt64-int64(state.DefaultCodeCacheSize))/(1024*1024) {
+			Fatalf("Invalid upper-cache replacement capacity")
+		}
+		resolved, err := config.ResolveUpperCacheCapacity(cleanMiB*1024*1024 + int64(state.DefaultCodeCacheSize))
+		if err != nil {
+			Fatalf("Invalid EthCache replacement configuration: %v", err)
+		}
+		config = resolved
+	}
 	return config
+}
+
+func makeUpperCleanCacheLimits(ctx *cli.Context) (trieClean int, stateClean int) {
+	trieClean = ethconfig.Defaults.TrieCleanCache
+	if ctx.IsSet(CacheFlag.Name) || ctx.IsSet(CacheTrieFlag.Name) {
+		trieClean = ctx.Int(CacheFlag.Name) * ctx.Int(CacheTrieFlag.Name) / 100
+	}
+	stateClean = ethconfig.Defaults.SnapshotCache
+	if !ctx.Bool(SnapshotFlag.Name) {
+		stateClean = 0
+	} else if ctx.IsSet(CacheFlag.Name) || ctx.IsSet(CacheSnapshotFlag.Name) {
+		stateClean = ctx.Int(CacheFlag.Name) * ctx.Int(CacheSnapshotFlag.Name) / 100
+	}
+	return trieClean, stateClean
 }
 
 // SetEthConfig applies eth-related command line flags to the config.
@@ -2440,6 +2476,9 @@ func MakeChainDatabase(ctx *cli.Context, stack *node.Node, readonly bool) ethdb.
 	)
 	switch {
 	case ctx.IsSet(RemoteDBFlag.Name):
+		if ctx.Bool(EthCacheReplaceUpperFlag.Name) {
+			Fatalf("--%s is not supported with --%s", EthCacheReplaceUpperFlag.Name, RemoteDBFlag.Name)
+		}
 		log.Info("Using remote db", "url", ctx.String(RemoteDBFlag.Name), "headers", len(ctx.StringSlice(HttpHeaderFlag.Name)))
 		client, err := DialRPCWithHeaders(ctx.String(RemoteDBFlag.Name), ctx.StringSlice(HttpHeaderFlag.Name))
 		if err != nil {
@@ -2600,6 +2639,14 @@ func MakeChain(ctx *cli.Context, stack *node.Node, readonly bool) (*core.BlockCh
 	}
 	if ctx.IsSet(CacheFlag.Name) || ctx.IsSet(CacheGCFlag.Name) {
 		options.TrieDirtyLimit = ctx.Int(CacheFlag.Name) * ctx.Int(CacheGCFlag.Name) / 100
+	}
+	if ctx.Bool(EthCacheReplaceUpperFlag.Name) {
+		if scheme != rawdb.PathScheme {
+			Fatalf("--%s requires path state scheme, got %q", EthCacheReplaceUpperFlag.Name, scheme)
+		}
+		options.TrieCleanLimit = 0
+		options.SnapshotLimit = 0
+		options.DisableCodeCache = true
 	}
 	vmcfg := vm.Config{
 		EnablePreimageRecording: ctx.Bool(VMEnableDebugFlag.Name),

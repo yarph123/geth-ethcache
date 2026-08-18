@@ -29,8 +29,8 @@ const (
 	// Number of codeHash->size associations to keep.
 	codeSizeCacheSize = 1_000_000
 
-	// Cache size granted for caching clean code.
-	codeCacheSize = 256 * 1024 * 1024
+	// DefaultCodeCacheSize is the byte capacity granted for caching clean code.
+	DefaultCodeCacheSize = 256 * 1024 * 1024
 )
 
 // CodeCache maintains cached contract code that is shared across blocks, enabling
@@ -42,26 +42,38 @@ type codeCache struct {
 	codeSizeCache *lru.Cache[common.Hash, int]
 }
 
-// newCodeCache initializes the contract code cache with the predefined capacity.
-func newCodeCache() *codeCache {
-	return &codeCache{
-		codeCache:     lru.NewSizeConstrainedCache[common.Hash, []byte](codeCacheSize),
-		codeSizeCache: lru.NewCache[common.Hash, int](codeSizeCacheSize),
+// newCodeCache initializes the contract code cache with the provided capacity.
+// A zero capacity disables both the code and code-size caches.
+func newCodeCache(capacity uint64) *codeCache {
+	cache := new(codeCache)
+	if capacity > 0 {
+		cache.codeCache = lru.NewSizeConstrainedCache[common.Hash, []byte](capacity)
+		cache.codeSizeCache = lru.NewCache[common.Hash, int](codeSizeCacheSize)
 	}
+	return cache
 }
 
 // Get returns the contract code associated with the provided code hash.
 func (c *codeCache) Get(hash common.Hash) ([]byte, bool) {
+	if c.codeCache == nil {
+		return nil, false
+	}
 	return c.codeCache.Get(hash)
 }
 
 // GetSize returns the contract code size associated with the provided code hash.
 func (c *codeCache) GetSize(hash common.Hash) (int, bool) {
+	if c.codeSizeCache == nil {
+		return 0, false
+	}
 	return c.codeSizeCache.Get(hash)
 }
 
 // Put adds the provided contract code along with its size information into the cache.
 func (c *codeCache) Put(hash common.Hash, code []byte) {
+	if c.codeCache == nil {
+		return
+	}
 	c.codeCache.Add(hash, code)
 	c.codeSizeCache.Add(hash, len(code))
 }
@@ -209,9 +221,15 @@ type CodeDB struct {
 
 // NewCodeDB constructs the contract code database with the provided key value store.
 func NewCodeDB(db ethdb.KeyValueStore) *CodeDB {
+	return NewCodeDBWithCache(db, DefaultCodeCacheSize)
+}
+
+// NewCodeDBWithCache constructs a contract code database with an explicit
+// byte capacity. A zero capacity disables the shared code and code-size caches.
+func NewCodeDBWithCache(db ethdb.KeyValueStore, capacity uint64) *CodeDB {
 	return &CodeDB{
 		db:    db,
-		cache: newCodeCache(),
+		cache: newCodeCache(capacity),
 	}
 }
 

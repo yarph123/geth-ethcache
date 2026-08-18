@@ -43,3 +43,31 @@ func TestConfigValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestReplacementConfigValidation(t *testing.T) {
+	unresolved := Config{Mode: ModeServe, ReplaceUpperCaches: true}
+	if err := unresolved.ValidateForStartup(); err != nil {
+		t.Fatalf("unresolved replacement config rejected at startup: %v", err)
+	}
+	if err := unresolved.Validate(); err == nil {
+		t.Fatal("unresolved replacement config passed strict validation")
+	}
+	resolved, err := unresolved.ResolveUpperCacheCapacity(1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.CapacityBytes != 1024 {
+		t.Fatalf("resolved capacity %d, want 1024", resolved.CapacityBytes)
+	}
+	explicit := unresolved
+	explicit.CapacityBytes = 1
+	if _, err := explicit.ResolveUpperCacheCapacity(1024); err == nil {
+		t.Fatal("replacement config accepted an explicit capacity")
+	}
+	for _, mode := range []Mode{ModeDisabled, ModeShadow} {
+		config := Config{Mode: mode, ReplaceUpperCaches: true}
+		if err := config.ValidateForStartup(); err == nil {
+			t.Fatalf("replacement config with mode %q unexpectedly succeeded", mode)
+		}
+	}
+}

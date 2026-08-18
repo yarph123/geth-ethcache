@@ -20,6 +20,7 @@ package eth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -35,6 +36,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/filtermaps"
 	"github.com/ethereum/go-ethereum/core/history"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/state/pruner"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/txpool/blobpool"
@@ -50,6 +52,7 @@ import (
 	"github.com/ethereum/go-ethereum/eth/protocols/snap"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/ethdb/ethcache"
 	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/internal/shutdowncheck"
@@ -85,6 +88,48 @@ const (
 	// performed by a disc/v4 source.
 	maxParallelENRRequests = 16
 )
+
+const mib = int64(1024 * 1024)
+
+type resolvedUpperCaches struct {
+	ethcache         ethcache.Config
+	trieCleanMiB     int
+	stateCleanMiB    int
+	disableCodeCache bool
+}
+
+func resolveUpperCacheReplacement(config *ethconfig.Config) (resolvedUpperCaches, error) {
+	resolved := resolvedUpperCaches{
+		ethcache:      config.EthCache,
+		trieCleanMiB:  config.TrieCleanCache,
+		stateCleanMiB: config.SnapshotCache,
+	}
+	if !config.EthCache.ReplaceUpperCaches {
+		if err := resolved.ethcache.Validate(); err != nil {
+			return resolvedUpperCaches{}, fmt.Errorf("invalid EthCache configuration: %w", err)
+		}
+		return resolved, nil
+	}
+	if config.StateScheme != "" && config.StateScheme != rawdb.PathScheme {
+		return resolvedUpperCaches{}, fmt.Errorf("upper-cache replacement requires path state scheme, got %q", config.StateScheme)
+	}
+	if config.TrieCleanCache < 0 || config.SnapshotCache < 0 {
+		return resolvedUpperCaches{}, fmt.Errorf("upper-cache replacement requires non-negative clean cache capacities, got trie=%d state=%d", config.TrieCleanCache, config.SnapshotCache)
+	}
+	cleanMiB := int64(config.TrieCleanCache) + int64(config.SnapshotCache)
+	if cleanMiB > (math.MaxInt64-int64(state.DefaultCodeCacheSize))/mib {
+		return resolvedUpperCaches{}, errors.New("upper-cache replacement capacity overflows int64")
+	}
+	ethcacheConfig, err := config.EthCache.ResolveUpperCacheCapacity(cleanMiB*mib + int64(state.DefaultCodeCacheSize))
+	if err != nil {
+		return resolvedUpperCaches{}, fmt.Errorf("invalid EthCache replacement configuration: %w", err)
+	}
+	resolved.ethcache = ethcacheConfig
+	resolved.trieCleanMiB = 0
+	resolved.stateCleanMiB = 0
+	resolved.disableCodeCache = true
+	return resolved, nil
+}
 
 // Config contains the configuration options of the ETH protocol.
 // Deprecated: use ethconfig.Config instead.
@@ -158,7 +203,14 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		}
 		config.TrieDirtyCache = 0
 	}
-	log.Info("Allocated trie memory caches", "clean", common.StorageSize(config.TrieCleanCache)*1024*1024, "dirty", common.StorageSize(config.TrieDirtyCache)*1024*1024)
+	upperCaches, err := resolveUpperCacheReplacement(config)
+	if err != nil {
+		return nil, err
+	}
+	log.Info("Allocated trie memory caches", "clean", common.StorageSize(upperCaches.trieCleanMiB)*1024*1024, "state", common.StorageSize(upperCaches.stateCleanMiB)*1024*1024, "dirty", common.StorageSize(config.TrieDirtyCache)*1024*1024)
+	if config.EthCache.ReplaceUpperCaches {
+		log.Info("Replaced upper clean caches with EthCache", "trie", common.StorageSize(config.TrieCleanCache)*1024*1024, "state", common.StorageSize(config.SnapshotCache)*1024*1024, "code", common.StorageSize(state.DefaultCodeCacheSize), "ethcache", common.StorageSize(upperCaches.ethcache.CapacityBytes))
+	}
 
 	dbOptions := node.DatabaseOptions{
 		Cache:             config.DatabaseCache,
@@ -166,7 +218,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		AncientsDirectory: config.DatabaseFreezer,
 		EraDirectory:      config.DatabaseEra,
 		MetricsNamespace:  "eth/db/chaindata/",
-		EthCache:          config.EthCache,
+		EthCache:          upperCaches.ethcache,
 	}
 	chainDb, err := stack.OpenDatabaseWithOptions("chaindata", dbOptions)
 	if err != nil {
@@ -175,6 +227,9 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	scheme, err := rawdb.ParseStateScheme(config.StateScheme, chainDb)
 	if err != nil {
 		return nil, err
+	}
+	if config.EthCache.ReplaceUpperCaches && scheme != rawdb.PathScheme {
+		return nil, fmt.Errorf("upper-cache replacement requires path state scheme, got %q", scheme)
 	}
 	// Try to recover offline state pruning only in hash-based.
 	if scheme == rawdb.HashScheme {
@@ -237,12 +292,13 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	}
 	var (
 		options = &core.BlockChainConfig{
-			TrieCleanLimit:          config.TrieCleanCache,
+			TrieCleanLimit:          upperCaches.trieCleanMiB,
 			NoPrefetch:              config.NoPrefetch,
 			TrieDirtyLimit:          config.TrieDirtyCache,
 			ArchiveMode:             config.NoPruning,
 			TrieTimeLimit:           config.TrieTimeout,
-			SnapshotLimit:           config.SnapshotCache,
+			SnapshotLimit:           upperCaches.stateCleanMiB,
+			DisableCodeCache:        upperCaches.disableCodeCache,
 			Preimages:               config.Preimages,
 			StateHistory:            config.StateHistory,
 			TrienodeHistory:         config.TrienodeHistory,

@@ -196,9 +196,10 @@ type BlockChainConfig struct {
 	NodeFullValueCheckpoint uint32
 
 	// State snapshot related options
-	SnapshotLimit   int  // Memory allowance (MB) to use for caching snapshot entries in memory
-	SnapshotNoBuild bool // Whether the background generation is allowed
-	SnapshotWait    bool // Wait for snapshot construction on startup. TODO(karalabe): This is a dirty hack for testing, nuke it
+	SnapshotLimit    int  // Memory allowance (MB) to use for caching snapshot entries in memory
+	SnapshotNoBuild  bool // Whether the background generation is allowed
+	SnapshotWait     bool // Wait for snapshot construction on startup. TODO(karalabe): This is a dirty hack for testing, nuke it
+	DisableCodeCache bool // Whether the shared clean contract-code and code-size caches are disabled
 
 	// HistoryPolicy defines the chain history pruning intent.
 	HistoryPolicy history.HistoryPolicy
@@ -408,12 +409,16 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 	log.Info(strings.Repeat("-", 153))
 	log.Info("")
 
+	codeDB := state.NewCodeDB(db)
+	if cfg.DisableCodeCache {
+		codeDB = state.NewCodeDBWithCache(db, 0)
+	}
 	bc := &BlockChain{
 		chainConfig:        chainConfig,
 		cfg:                cfg,
 		db:                 db,
 		triedb:             triedb,
-		codedb:             state.NewCodeDB(db),
+		codedb:             codeDB,
 		jumpDestCache:      NewJumpDestCache(),
 		triegc:             prque.New[int64, common.Hash](nil),
 		chainmu:            syncx.NewClosableMutex(),
