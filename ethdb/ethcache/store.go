@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb"
+	gethmetrics "github.com/ethereum/go-ethereum/metrics"
 )
 
 var (
@@ -73,13 +74,16 @@ func NewStore(backend ethdb.KeyValueStore, config Config, metricsNamespace strin
 	if err != nil {
 		return nil, err
 	}
+	storeMetrics := newStoreMetrics(metricsNamespace, gethmetrics.Enabled())
 	store := &Store{
 		backend: backend,
 		policy:  policy,
 		config:  config,
-		metrics: newStoreMetrics(metricsNamespace),
+		metrics: storeMetrics,
 	}
-	store.metrics.updatePolicy(policy.Snapshot())
+	if storeMetrics.detailed {
+		policy.setMetrics(storeMetrics)
+	}
 	return store, nil
 }
 
@@ -90,10 +94,8 @@ func (s *Store) Has(key []byte) (bool, error) {
 	if s.closed {
 		return false, ErrClosed
 	}
-	category := classifyKey(key)
-	s.metrics.request(category)
+	category := s.metrics.request(key)
 	cached := s.policy.Has(key)
-	s.metrics.updatePolicy(s.policy.Snapshot())
 	if s.config.Mode == ModeServe && cached {
 		s.metrics.hasHits.Inc(1)
 		s.metrics.serveHit(category)
@@ -107,10 +109,15 @@ func (s *Store) Has(key []byte) (bool, error) {
 			s.metrics.shadowWouldMisses.Inc(1)
 		}
 	}
-	start := time.Now()
+	var start time.Time
+	if s.metrics.detailed {
+		start = time.Now()
+	}
 	has, err := s.backend.Has(key)
 	s.metrics.backendHas.Inc(1)
-	s.metrics.backendHasNanos.Inc(time.Since(start).Nanoseconds())
+	if s.metrics.detailed {
+		s.metrics.backendHasNanos.Inc(time.Since(start).Nanoseconds())
+	}
 	if s.config.Mode == ModeServe {
 		s.metrics.hasMisses.Inc(1)
 	}
@@ -121,7 +128,6 @@ func (s *Store) Has(key []byte) (bool, error) {
 			s.recordShadowError(err)
 		}
 		s.policy.Delete(key)
-		s.metrics.updatePolicy(s.policy.Snapshot())
 	}
 	return has, err
 }
@@ -133,10 +139,8 @@ func (s *Store) Get(key []byte) ([]byte, error) {
 	if s.closed {
 		return nil, ErrClosed
 	}
-	category := classifyKey(key)
-	s.metrics.request(category)
+	category := s.metrics.request(key)
 	cachedValue, cached := s.policy.Get(key)
-	s.metrics.updatePolicy(s.policy.Snapshot())
 	if s.config.Mode == ModeServe && cached {
 		s.metrics.getHits.Inc(1)
 		s.metrics.backendGetAvoided.Inc(1)
@@ -151,15 +155,19 @@ func (s *Store) Get(key []byte) ([]byte, error) {
 			s.metrics.shadowWouldMisses.Inc(1)
 		}
 	}
-	start := time.Now()
+	var start time.Time
+	if s.metrics.detailed {
+		start = time.Now()
+	}
 	value, err := s.backend.Get(key)
 	s.metrics.backendGets.Inc(1)
-	s.metrics.backendGetNanos.Inc(time.Since(start).Nanoseconds())
+	if s.metrics.detailed {
+		s.metrics.backendGetNanos.Inc(time.Since(start).Nanoseconds())
+	}
 	if err != nil {
 		if s.config.Mode == ModeShadow && cached {
 			s.recordShadowError(err)
 			s.policy.Delete(key)
-			s.metrics.updatePolicy(s.policy.Snapshot())
 		}
 		if s.config.Mode == ModeServe {
 			s.metrics.getMisses.Inc(1)
@@ -177,7 +185,6 @@ func (s *Store) Get(key []byte) ([]byte, error) {
 		s.metrics.getMisses.Inc(1)
 		s.policy.Put(key, value)
 	}
-	s.metrics.updatePolicy(s.policy.Snapshot())
 	return value, nil
 }
 
@@ -188,15 +195,18 @@ func (s *Store) Put(key, value []byte) error {
 	if s.closed {
 		return ErrClosed
 	}
-	s.metrics.puts.Inc(1)
+	if s.metrics.detailed {
+		s.metrics.puts.Inc(1)
+	}
 	err := s.backend.Put(key, value)
 	if err != nil {
 		s.policy.Delete(key)
-		s.metrics.writeInvalidations.Inc(1)
+		if s.metrics.detailed {
+			s.metrics.writeInvalidations.Inc(1)
+		}
 	} else {
 		s.applyPutLocked(key, value)
 	}
-	s.metrics.updatePolicy(s.policy.Snapshot())
 	return err
 }
 
@@ -207,11 +217,14 @@ func (s *Store) Delete(key []byte) error {
 	if s.closed {
 		return ErrClosed
 	}
-	s.metrics.deletes.Inc(1)
+	if s.metrics.detailed {
+		s.metrics.deletes.Inc(1)
+	}
 	err := s.backend.Delete(key)
 	s.policy.Delete(key)
-	s.metrics.writeInvalidations.Inc(1)
-	s.metrics.updatePolicy(s.policy.Snapshot())
+	if s.metrics.detailed {
+		s.metrics.writeInvalidations.Inc(1)
+	}
 	return err
 }
 
@@ -222,7 +235,9 @@ func (s *Store) DeleteRange(start, end []byte) error {
 	if s.closed {
 		return ErrClosed
 	}
-	s.metrics.deleteRanges.Inc(1)
+	if s.metrics.detailed {
+		s.metrics.deleteRanges.Inc(1)
+	}
 	err := s.backend.DeleteRange(start, end)
 	s.purgeLocked()
 	return err
@@ -320,14 +335,20 @@ func (s *Store) applyPutLocked(key, value []byte) {
 	switch s.config.WriteAdmission {
 	case WriteAdmissionAll:
 		s.policy.Put(key, value)
-		s.metrics.writeAdmissions.Inc(1)
+		if s.metrics.detailed {
+			s.metrics.writeAdmissions.Inc(1)
+		}
 	case WriteAdmissionUpdateOnly:
 		if s.policy.Update(key, value) {
-			s.metrics.writeUpdates.Inc(1)
+			if s.metrics.detailed {
+				s.metrics.writeUpdates.Inc(1)
+			}
 		}
 	case WriteAdmissionInvalidate:
 		s.policy.Delete(key)
-		s.metrics.writeInvalidations.Inc(1)
+		if s.metrics.detailed {
+			s.metrics.writeInvalidations.Inc(1)
+		}
 	default:
 		panic(fmt.Sprintf("invalid write admission mode %q", s.config.WriteAdmission))
 	}
@@ -336,7 +357,6 @@ func (s *Store) applyPutLocked(key, value []byte) {
 func (s *Store) purgeLocked() {
 	s.policy.Purge()
 	s.metrics.fullPurges.Inc(1)
-	s.metrics.updatePolicy(s.policy.Snapshot())
 }
 
 func (s *Store) recordShadowError(err error) {

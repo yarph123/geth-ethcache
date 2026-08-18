@@ -11,7 +11,6 @@ package ethcache
 import (
 	"bytes"
 	"container/list"
-	"strings"
 	"sync"
 	"unsafe"
 )
@@ -20,7 +19,7 @@ const estimatedMapOverheadBytes = int64(32)
 
 type policyEntry struct {
 	key          string
-	value        []byte
+	value        []byte // Immutable while installed; updates replace the slice.
 	frequency    uint64
 	lastReadTick uint64
 	level        int
@@ -64,6 +63,7 @@ type Policy struct {
 	evictions      uint64
 	evictedBytes   int64
 	oversized      uint64
+	metrics        *storeMetrics
 }
 
 // NewPolicy constructs a policy from a validated configuration.
@@ -90,17 +90,22 @@ func NewPolicy(config Config) (*Policy, error) {
 // Get retrieves a copied value and records a value read.
 func (p *Policy) Get(key []byte) ([]byte, bool) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	p.readTick++
 	p.demoteExpiredLocked()
 	entry, ok := p.entries[string(key)]
 	if !ok {
+		p.mu.Unlock()
 		return nil, false
 	}
 	entry.lastReadTick = p.readTick
+	promotions := p.promotions
 	p.promoteLocked(entry)
-	return bytes.Clone(entry.value), true
+	if p.promotions != promotions {
+		p.updateMetricsLocked()
+	}
+	value := entry.value
+	p.mu.Unlock()
+	return bytes.Clone(value), true
 }
 
 // Has checks for a complete cached value and refreshes its policy position.
@@ -113,7 +118,11 @@ func (p *Policy) Has(key []byte) bool {
 		return false
 	}
 	entry.lastReadTick = p.readTick
+	promotions := p.promotions
 	p.promoteLocked(entry)
+	if p.promotions != promotions {
+		p.updateMetricsLocked()
+	}
 	return true
 }
 
@@ -127,19 +136,28 @@ func (p *Policy) Contains(key []byte) bool {
 
 // Put admits or updates a copied key/value pair. Writes do not increase read frequency.
 func (p *Policy) Put(key, value []byte) {
+	lookup := string(key)
+	ownedValue := value
+	accounted := estimatedEntryMetadataBytes + int64(len(key)) + int64(len(value))
+	if p.capacity > 0 && accounted <= p.capacity {
+		ownedValue = bytes.Clone(value)
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.putLocked(key, value, false)
+	p.putLocked(lookup, len(key), ownedValue, false, false)
+	p.updateMetricsLocked()
 }
 
 // Update updates an existing entry and reports whether the key was cached.
 func (p *Policy) Update(key, value []byte) bool {
+	lookup := string(key)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if _, ok := p.entries[string(key)]; !ok {
+	if _, ok := p.entries[lookup]; !ok {
 		return false
 	}
-	p.putLocked(key, value, true)
+	p.putLocked(lookup, len(key), value, true, true)
+	p.updateMetricsLocked()
 	return true
 }
 
@@ -152,6 +170,7 @@ func (p *Policy) Delete(key []byte) bool {
 		return false
 	}
 	p.removeLocked(entry, false)
+	p.updateMetricsLocked()
 	return true
 }
 
@@ -159,6 +178,11 @@ func (p *Policy) Delete(key []byte) bool {
 func (p *Policy) Purge() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.purgeLocked()
+	p.updateMetricsLocked()
+}
+
+func (p *Policy) purgeLocked() {
 	clear(p.entries)
 	for _, level := range p.levels {
 		level.Init()
@@ -190,10 +214,32 @@ func (p *Policy) Snapshot() PolicyStats {
 	return stats
 }
 
-func (p *Policy) putLocked(key, value []byte, updateOnly bool) {
-	lookup := string(key)
+func (p *Policy) setMetrics(metrics *storeMetrics) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.metrics = metrics
+	p.updateMetricsLocked()
+}
+
+func (p *Policy) updateMetricsLocked() {
+	if p.metrics == nil {
+		return
+	}
+	p.metrics.updatePolicy(PolicyStats{
+		Entries:         len(p.entries),
+		PayloadBytes:    p.payloadBytes,
+		AccountedBytes:  p.accountedBytes,
+		CapacityBytes:   p.capacity,
+		Promotions:      p.promotions,
+		Evictions:       p.evictions,
+		EvictedBytes:    p.evictedBytes,
+		OversizedBypass: p.oversized,
+	})
+}
+
+func (p *Policy) putLocked(lookup string, keyLength int, value []byte, updateOnly, cloneValue bool) {
 	entry, exists := p.entries[lookup]
-	accounted := estimatedEntryMetadataBytes + int64(len(key)) + int64(len(value))
+	accounted := estimatedEntryMetadataBytes + int64(keyLength) + int64(len(value))
 	if accounted > p.capacity || p.capacity == 0 {
 		p.oversized++
 		if exists {
@@ -210,16 +256,24 @@ func (p *Policy) putLocked(key, value []byte, updateOnly bool) {
 		p.payloadBytes += int64(len(value)) - int64(len(entry.value))
 		p.accountedBytes += delta
 		p.levelBytes[entry.level] += delta
-		entry.value = bytes.Clone(value)
+		if cloneValue {
+			entry.value = bytes.Clone(value)
+		} else {
+			entry.value = value
+		}
 		entry.accounted = accounted
 		p.levels[entry.level].MoveToFront(entry.element)
 		return
 	}
 	p.evictUntilLocked(accounted, nil)
-	ownedKey := strings.Clone(string(key))
+	ownedKey := lookup
+	ownedValue := value
+	if cloneValue {
+		ownedValue = bytes.Clone(value)
+	}
 	entry = &policyEntry{
 		key:          ownedKey,
-		value:        bytes.Clone(value),
+		value:        ownedValue,
 		frequency:    1,
 		lastReadTick: p.readTick,
 		level:        0,

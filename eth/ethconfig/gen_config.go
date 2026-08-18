@@ -48,6 +48,10 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		TrieDirtyCache          int
 		TrieTimeout             time.Duration
 		SnapshotCache           int
+		CodeCache               int
+		JumpDestCache           int
+		UpperCache              int
+		ExecutionCache          int
 		Preimages               bool
 		FilterLogCacheSize      int
 		LogQueryLimit           int
@@ -106,6 +110,10 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.TrieDirtyCache = c.TrieDirtyCache
 	enc.TrieTimeout = c.TrieTimeout
 	enc.SnapshotCache = c.SnapshotCache
+	enc.CodeCache = c.CodeCache
+	enc.JumpDestCache = c.JumpDestCache
+	enc.UpperCache = c.UpperCache
+	enc.ExecutionCache = c.ExecutionCache
 	enc.Preimages = c.Preimages
 	enc.FilterLogCacheSize = c.FilterLogCacheSize
 	enc.LogQueryLimit = c.LogQueryLimit
@@ -168,6 +176,10 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		TrieDirtyCache          *int
 		TrieTimeout             *time.Duration
 		SnapshotCache           *int
+		CodeCache               *int
+		JumpDestCache           *int
+		UpperCache              *int
+		ExecutionCache          *int
 		Preimages               *bool
 		FilterLogCacheSize      *int
 		LogQueryLimit           *int
@@ -288,6 +300,18 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.SnapshotCache != nil {
 		c.SnapshotCache = *dec.SnapshotCache
+	}
+	if dec.CodeCache != nil {
+		c.CodeCache = *dec.CodeCache
+	}
+	if dec.JumpDestCache != nil {
+		c.JumpDestCache = *dec.JumpDestCache
+	}
+	if dec.UpperCache != nil {
+		c.UpperCache = *dec.UpperCache
+	}
+	if dec.ExecutionCache != nil {
+		c.ExecutionCache = *dec.ExecutionCache
 	}
 	if dec.Preimages != nil {
 		c.Preimages = *dec.Preimages

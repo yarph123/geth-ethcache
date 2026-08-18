@@ -131,6 +131,11 @@ const (
 	receiptsCacheLimit = 32
 	txLookupCacheLimit = 1024
 
+	// fastcache rounds every positive capacity below 32 MiB up to 32 MiB.
+	// Unified budgeting must reject such requests instead of silently exceeding
+	// the configured total.
+	minPathStateCleanLimit = 32
+
 	// BlockChainVersion ensures that an incompatible database forces a resync from scratch.
 	//
 	// Changelog:
@@ -196,9 +201,14 @@ type BlockChainConfig struct {
 	NodeFullValueCheckpoint uint32
 
 	// State snapshot related options
-	SnapshotLimit   int  // Memory allowance (MB) to use for caching snapshot entries in memory
-	SnapshotNoBuild bool // Whether the background generation is allowed
-	SnapshotWait    bool // Wait for snapshot construction on startup. TODO(karalabe): This is a dirty hack for testing, nuke it
+	SnapshotLimit       int  // Memory allowance (MB) to use for caching snapshot entries in memory
+	SnapshotNoBuild     bool // Whether the background generation is allowed
+	SnapshotWait        bool // Wait for snapshot construction on startup. TODO(karalabe): This is a dirty hack for testing, nuke it
+	CodeCacheLimit      int  // Memory allowance (MB) for cached clean contract code; zero uses the state package default
+	UpperCacheLimit     int  // Shared PathDB state-clean and clean-code budget (MB); zero disables unified budgeting
+	ExecutionCacheLimit int  // Shared state-clean, clean-code and JUMPDEST budget (MB); zero disables three-cache budgeting
+	// Memory allowance (MB) for JUMPDEST analysis. Zero uses the default; -1 disables it.
+	JumpDestCacheLimit int
 
 	// HistoryPolicy defines the chain history pruning intent.
 	HistoryPolicy history.HistoryPolicy
@@ -332,6 +342,7 @@ type BlockChain struct {
 	triedb        *triedb.Database                 // The database handler for maintaining trie nodes.
 	codedb        *state.CodeDB                    // The database handler for maintaining contract codes.
 	jumpDestCache vm.JumpDestCache                 // Shared JUMPDEST analysis cache for block processing
+	cacheResizeMu sync.Mutex                       // Serializes coordinated execution-cache capacity changes
 	txIndexer     *txIndexer                       // Transaction indexer, might be nil if not enabled
 
 	hc               *HeaderChain
@@ -377,12 +388,66 @@ type BlockChain struct {
 	slowBlockThreshold time.Duration // Block execution time threshold beyond which detailed statistics will be logged
 }
 
+// resolveUpperCache applies an optional fixed budget across execution-layer
+// caches. The caches retain their existing data formats and replacement
+// policies; only their capacities are coordinated here. UpperCacheLimit keeps
+// the original two-cache experiment, while ExecutionCacheLimit explicitly adds
+// the JUMPDEST analysis cache.
+func (cfg *BlockChainConfig) resolveUpperCache() error {
+	if cfg.UpperCacheLimit < 0 {
+		return fmt.Errorf("upper cache limit must not be negative: %d", cfg.UpperCacheLimit)
+	}
+	if cfg.ExecutionCacheLimit < 0 {
+		return fmt.Errorf("execution cache limit must not be negative: %d", cfg.ExecutionCacheLimit)
+	}
+	if cfg.CodeCacheLimit < 0 {
+		return fmt.Errorf("code cache limit must not be negative: %d", cfg.CodeCacheLimit)
+	}
+	if cfg.JumpDestCacheLimit < -1 {
+		return fmt.Errorf("jumpdest cache limit must be -1 or greater: %d", cfg.JumpDestCacheLimit)
+	}
+	if cfg.UpperCacheLimit > 0 && cfg.ExecutionCacheLimit > 0 {
+		return errors.New("upper and execution cache budgets are mutually exclusive")
+	}
+	total := cfg.UpperCacheLimit
+	jumpDest := 0
+	if cfg.ExecutionCacheLimit > 0 {
+		total = cfg.ExecutionCacheLimit
+		if cfg.JumpDestCacheLimit <= 0 {
+			return errors.New("execution cache budget requires an explicit positive jumpdest cache limit")
+		}
+		jumpDest = cfg.JumpDestCacheLimit
+	}
+	if total == 0 {
+		return nil
+	}
+	if cfg.StateScheme != rawdb.PathScheme {
+		return fmt.Errorf("upper cache budget requires path state scheme, got %q", cfg.StateScheme)
+	}
+	if cfg.CodeCacheLimit == 0 {
+		return errors.New("upper cache budget requires an explicit positive code cache limit")
+	}
+	if cfg.CodeCacheLimit+jumpDest > total {
+		return fmt.Errorf("code and jumpdest cache limits %d+%d MB exceed cache budget %d MB", cfg.CodeCacheLimit, jumpDest, total)
+	}
+	state := total - cfg.CodeCacheLimit - jumpDest
+	if state > 0 && state < minPathStateCleanLimit {
+		return fmt.Errorf("state-clean cache share %d MB is below its realizable minimum %d MB; use zero or at least %d MB", state, minPathStateCleanLimit, minPathStateCleanLimit)
+	}
+	cfg.SnapshotLimit = state
+	log.Info("Allocated fixed execution cache budget", "total", common.StorageSize(total)*1024*1024, "state", common.StorageSize(cfg.SnapshotLimit)*1024*1024, "code", common.StorageSize(cfg.CodeCacheLimit)*1024*1024, "jumpdest", common.StorageSize(jumpDest)*1024*1024)
+	return nil
+}
+
 // NewBlockChain returns a fully initialised block chain using information
 // available in the database. It initialises the default Ethereum Validator
 // and Processor.
 func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine, cfg *BlockChainConfig) (*BlockChain, error) {
 	if cfg == nil {
 		cfg = DefaultConfig()
+	}
+	if err := cfg.resolveUpperCache(); err != nil {
+		return nil, err
 	}
 
 	// Open trie database with provided config
@@ -408,13 +473,23 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 	log.Info(strings.Repeat("-", 153))
 	log.Info("")
 
+	codeDB := state.NewCodeDB(db)
+	if cfg.CodeCacheLimit > 0 {
+		codeDB = state.NewCodeDBWithCache(db, uint64(cfg.CodeCacheLimit)*1024*1024)
+	}
+	jumpDestCache := NewJumpDestCache()
+	if cfg.JumpDestCacheLimit < 0 {
+		jumpDestCache = nil
+	} else if cfg.JumpDestCacheLimit > 0 {
+		jumpDestCache = NewJumpDestCacheWithCapacity(uint64(cfg.JumpDestCacheLimit) * 1024 * 1024)
+	}
 	bc := &BlockChain{
 		chainConfig:        chainConfig,
 		cfg:                cfg,
 		db:                 db,
 		triedb:             triedb,
-		codedb:             state.NewCodeDB(db),
-		jumpDestCache:      NewJumpDestCache(),
+		codedb:             codeDB,
+		jumpDestCache:      jumpDestCache,
 		triegc:             prque.New[int64, common.Hash](nil),
 		chainmu:            syncx.NewClosableMutex(),
 		bodyCache:          lru.NewCache[common.Hash, *types.Body](bodyCacheLimit),

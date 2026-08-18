@@ -43,6 +43,33 @@ func TestBatchPendingInvisibleAndOrderedCommit(t *testing.T) {
 	}
 }
 
+func TestBatchCommitPreservesCallerOwnership(t *testing.T) {
+	backend := &countingStore{KeyValueStore: memorydb.New()}
+	store := newTestStore(t, ModeServe, WriteAdmissionAll, backend)
+	defer store.Close()
+	batch := store.NewBatch()
+	defer batch.Close()
+	key := []byte("key")
+	value := []byte("value")
+	if err := batch.Put(key, value); err != nil {
+		t.Fatal(err)
+	}
+	key[0] = 'X'
+	value[0] = 'X'
+	if err := batch.Write(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Get([]byte("key"))
+	if err != nil || !bytes.Equal(got, []byte("value")) {
+		t.Fatalf("Get after caller mutation = %q, %v", got, err)
+	}
+	got[0] = 'Y'
+	got, err = store.Get([]byte("key"))
+	if err != nil || !bytes.Equal(got, []byte("value")) {
+		t.Fatalf("cached batch value was aliased: %q, %v", got, err)
+	}
+}
+
 func TestBatchFailureInvalidatesTouchedKeys(t *testing.T) {
 	backend := &countingStore{KeyValueStore: memorydb.New(), failBatchWrite: true}
 	store := newTestStore(t, ModeServe, WriteAdmissionAll, backend)

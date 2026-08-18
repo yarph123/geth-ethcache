@@ -34,9 +34,18 @@ const (
 	// shards and reduce mutex contention from the parallel prefetcher.
 	jumpDestBuckets = 8
 
-	// jumpDestBucketSize is the per-shard byte budget.
-	jumpDestBucketSize = 8 * 1024 * 1024
+	// jumpDestCacheSize is the default total byte budget across all shards.
+	jumpDestCacheSize = 64 * 1024 * 1024
 )
+
+// JumpDestCacheStats describes the aggregate occupancy and eviction activity
+// of the shared JUMPDEST analysis cache.
+type JumpDestCacheStats struct {
+	Entries   int
+	Size      uint64
+	Capacity  uint64
+	Evictions uint64
+}
 
 // shardedJumpDestCache is a thread-safe, byte-bounded LRU of JUMPDEST analysis
 // bitmaps, sharded into independent buckets to reduce lock contention. It is
@@ -50,11 +59,51 @@ type shardedJumpDestCache struct {
 
 // NewJumpDestCache constructs the analysis cache.
 func NewJumpDestCache() vm.JumpDestCache {
+	return NewJumpDestCacheWithCapacity(jumpDestCacheSize)
+}
+
+// NewJumpDestCacheWithCapacity constructs an analysis cache with an explicit
+// total byte capacity. A zero capacity disables the cache.
+func NewJumpDestCacheWithCapacity(capacity uint64) vm.JumpDestCache {
+	if capacity == 0 {
+		return nil
+	}
 	c := new(shardedJumpDestCache)
 	for i := range c.buckets {
-		c.buckets[i].dest = lru.NewSizeConstrainedCache[common.Hash, vm.BitVec](jumpDestBucketSize)
+		bucketCapacity := capacity / jumpDestBuckets
+		if uint64(i) < capacity%jumpDestBuckets {
+			bucketCapacity++
+		}
+		c.buckets[i].dest = lru.NewSizeConstrainedCache[common.Hash, vm.BitVec](bucketCapacity)
 	}
 	return c
+}
+
+// CacheStats returns a consistent aggregate snapshot across all shards.
+func (c *shardedJumpDestCache) CacheStats() JumpDestCacheStats {
+	var result JumpDestCacheStats
+	for i := range c.buckets {
+		stats := c.buckets[i].dest.Stats()
+		result.Entries += stats.Entries
+		result.Size += stats.Size
+		result.Capacity += stats.Capacity
+		result.Evictions += stats.Evictions
+	}
+	return result
+}
+
+// Resize changes the aggregate capacity while retaining the most recently
+// used analysis results that fit in each shard.
+func (c *shardedJumpDestCache) Resize(capacity uint64) int {
+	var evicted int
+	for i := range c.buckets {
+		bucketCapacity := capacity / jumpDestBuckets
+		if uint64(i) < capacity%jumpDestBuckets {
+			bucketCapacity++
+		}
+		evicted += c.buckets[i].dest.Resize(bucketCapacity)
+	}
+	return evicted
 }
 
 // Load retrieves the cached jumpdest analysis for the given code hash.

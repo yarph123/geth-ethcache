@@ -21,6 +21,7 @@ type categoryMetrics struct {
 }
 
 type storeMetrics struct {
+	detailed               bool
 	getHits                *metrics.Counter
 	getMisses              *metrics.Counter
 	hasHits                *metrics.Counter
@@ -55,7 +56,7 @@ type storeMetrics struct {
 	categories             map[keyCategory]categoryMetrics
 }
 
-func newStoreMetrics(namespace string) *storeMetrics {
+func newStoreMetrics(namespace string, detailed bool) *storeMetrics {
 	prefix := strings.TrimSuffix(namespace, "/")
 	if prefix != "" {
 		prefix += "/"
@@ -68,6 +69,7 @@ func newStoreMetrics(namespace string) *storeMetrics {
 		return metrics.GetOrRegisterGauge(prefix+name, nil)
 	}
 	m := &storeMetrics{
+		detailed:               detailed,
 		getHits:                counter("get/hit"),
 		getMisses:              counter("get/miss"),
 		hasHits:                counter("has/hit"),
@@ -113,6 +115,9 @@ func newStoreMetrics(namespace string) *storeMetrics {
 }
 
 func (m *storeMetrics) updatePolicy(stats PolicyStats) {
+	if !m.detailed {
+		return
+	}
 	m.entries.Update(int64(stats.Entries))
 	m.payloadBytes.Update(stats.PayloadBytes)
 	m.accountedBytes.Update(stats.AccountedBytes)
@@ -123,14 +128,25 @@ func (m *storeMetrics) updatePolicy(stats PolicyStats) {
 	m.oversizedBypass.Update(int64(stats.OversizedBypass))
 }
 
-func (m *storeMetrics) request(category keyCategory) {
+func (m *storeMetrics) request(key []byte) keyCategory {
+	if !m.detailed {
+		return categoryOther
+	}
+	category := classifyKey(key)
 	m.categories[category].requests.Inc(1)
+	return category
 }
 
 func (m *storeMetrics) serveHit(category keyCategory) {
+	if !m.detailed {
+		return
+	}
 	m.categories[category].serveHits.Inc(1)
 }
 
 func (m *storeMetrics) wouldHit(category keyCategory) {
+	if !m.detailed {
+		return
+	}
 	m.categories[category].wouldHits.Inc(1)
 }

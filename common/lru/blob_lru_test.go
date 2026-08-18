@@ -64,6 +64,9 @@ func TestSizeConstrainedCache(t *testing.T) {
 			t.Fatalf("wrong value, have %v want %v", have, want)
 		}
 	}
+	if stats := lru.Stats(); stats.Entries != 10 || stats.Size != 100 || stats.Capacity != 100 || stats.Evictions != 1 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
 }
 
 // This test adds inserting an element exceeding the max size.
@@ -151,5 +154,30 @@ func TestSizeConstrainedCacheEmpties(t *testing.T) {
 		} else if v != nil {
 			t.Fatalf("test %d, v is not nil", i)
 		}
+	}
+}
+
+func TestSizeConstrainedCacheResize(t *testing.T) {
+	cache := NewSizeConstrainedCache[int, []byte](12)
+	cache.Add(1, make([]byte, 4))
+	cache.Add(2, make([]byte, 4))
+	cache.Add(3, make([]byte, 4))
+	if evicted := cache.Resize(8); evicted != 1 {
+		t.Fatalf("shrink evicted %d entries, want 1", evicted)
+	}
+	if _, ok := cache.Get(1); ok {
+		t.Fatal("oldest entry survived shrink")
+	}
+	if stats := cache.Stats(); stats.Size != 8 || stats.Capacity != 8 || stats.Evictions != 1 {
+		t.Fatalf("unexpected stats after shrink: %+v", stats)
+	}
+	cache.Resize(16)
+	if _, ok := cache.Get(2); !ok {
+		t.Fatal("grow discarded a retained entry")
+	}
+	cache.Resize(0)
+	cache.Add(4, make([]byte, 1))
+	if stats := cache.Stats(); stats.Entries != 0 || stats.Size != 0 || stats.Capacity != 0 {
+		t.Fatalf("zero-capacity cache retained data: %+v", stats)
 	}
 }

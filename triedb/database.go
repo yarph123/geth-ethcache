@@ -204,6 +204,15 @@ func (db *Database) Scheme() string {
 	return rawdb.HashScheme
 }
 
+// CleanCacheStats returns clean-cache statistics for the path database.
+func (db *Database) CleanCacheStats() (pathdb.CleanCacheStats, bool) {
+	pdb, ok := db.backend.(*pathdb.Database)
+	if !ok {
+		return pathdb.CleanCacheStats{}, false
+	}
+	return pdb.CleanCacheStats(), true
+}
+
 // Close flushes the dangling preimages to disk and closes the trie database.
 // It is meant to be called when closing the blockchain object, so that all
 // resources held can be released correctly.

@@ -33,10 +33,20 @@ type blobType interface {
 // OBS: This cache assumes that items are content-addressed: keys are unique per content.
 // In other words: two Add(..) with the same key K, will always have the same value V.
 type SizeConstrainedCache[K comparable, V blobType] struct {
-	size    uint64
-	maxSize uint64
-	lru     BasicLRU[K, V]
-	lock    sync.Mutex
+	size      uint64
+	maxSize   uint64
+	evictions uint64
+	lru       BasicLRU[K, V]
+	lock      sync.Mutex
+}
+
+// SizeConstrainedCacheStats describes the current occupancy and cumulative
+// eviction activity of a size-constrained cache.
+type SizeConstrainedCacheStats struct {
+	Entries   int
+	Size      uint64
+	Capacity  uint64
+	Evictions uint64
 }
 
 // NewSizeConstrainedCache creates a new size-constrained LRU cache.
@@ -56,6 +66,11 @@ func (c *SizeConstrainedCache[K, V]) Add(key K, value V) (evicted bool) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
+	// A zero capacity is a runtime-disabled cache. Unlike a positive cache, it
+	// must not retain an oversized value.
+	if c.maxSize == 0 {
+		return false
+	}
 	// Unless it is already present, might need to evict something.
 	// OBS: If it is present, we still call Add internally to bump the recentness.
 	if !c.lru.Contains(key) {
@@ -68,10 +83,32 @@ func (c *SizeConstrainedCache[K, V]) Add(key K, value V) (evicted bool) {
 				break
 			}
 			targetSize -= uint64(len(v))
+			c.evictions++
 		}
 		c.size = targetSize
 	}
 	c.lru.Add(key, value)
+	return evicted
+}
+
+// Resize changes the byte capacity while retaining the most recently used
+// entries that fit. Shrinking evicts old entries synchronously; growing does
+// not rebuild or copy existing values. The returned count is the number of
+// entries evicted by this resize.
+func (c *SizeConstrainedCache[K, V]) Resize(maxSize uint64) (evicted int) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	c.maxSize = maxSize
+	for c.size > c.maxSize {
+		_, value, ok := c.lru.RemoveOldest()
+		if !ok {
+			break
+		}
+		c.size -= uint64(len(value))
+		c.evictions++
+		evicted++
+	}
 	return evicted
 }
 
@@ -81,4 +118,18 @@ func (c *SizeConstrainedCache[K, V]) Get(key K) (V, bool) {
 	defer c.lock.Unlock()
 
 	return c.lru.Get(key)
+}
+
+// Stats returns a consistent snapshot of the cache occupancy and eviction
+// counters.
+func (c *SizeConstrainedCache[K, V]) Stats() SizeConstrainedCacheStats {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	return SizeConstrainedCacheStats{
+		Entries:   c.lru.Len(),
+		Size:      c.size,
+		Capacity:  c.maxSize,
+		Evictions: c.evictions,
+	}
 }

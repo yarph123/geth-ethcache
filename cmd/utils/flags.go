@@ -572,6 +572,30 @@ var (
 		Value:    10,
 		Category: flags.PerfCategory,
 	}
+	CacheCodeFlag = &cli.IntFlag{
+		Name:     "cache.code",
+		Usage:    "Megabytes of clean contract code kept in memory",
+		Value:    ethconfig.Defaults.CodeCache,
+		Category: flags.PerfCategory,
+	}
+	CacheJumpDestFlag = &cli.IntFlag{
+		Name:     "cache.jumpdest",
+		Usage:    "Megabytes of JUMPDEST analysis kept in memory (-1 disables it)",
+		Value:    ethconfig.Defaults.JumpDestCache,
+		Category: flags.PerfCategory,
+	}
+	CacheUpperFlag = &cli.IntFlag{
+		Name:     "cache.upper",
+		Usage:    "Megabytes shared by PathDB clean state and clean contract code (0 disables fixed upper budgeting)",
+		Value:    0,
+		Category: flags.PerfCategory,
+	}
+	CacheExecutionFlag = &cli.IntFlag{
+		Name:     "cache.execution",
+		Usage:    "Megabytes shared by PathDB clean state, clean contract code and JUMPDEST analysis (0 disables fixed budgeting)",
+		Value:    0,
+		Category: flags.PerfCategory,
+	}
 	CacheNoPrefetchFlag = &cli.BoolFlag{
 		Name:     "cache.noprefetch",
 		Usage:    "Disable heuristic state prefetch during block import (less CPU and disk IO, more time waiting for data)",
@@ -1974,6 +1998,18 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 	if ctx.IsSet(CacheFlag.Name) || ctx.IsSet(CacheSnapshotFlag.Name) {
 		cfg.SnapshotCache = ctx.Int(CacheFlag.Name) * ctx.Int(CacheSnapshotFlag.Name) / 100
 	}
+	if ctx.IsSet(CacheCodeFlag.Name) {
+		cfg.CodeCache = ctx.Int(CacheCodeFlag.Name)
+	}
+	if ctx.IsSet(CacheJumpDestFlag.Name) {
+		cfg.JumpDestCache = ctx.Int(CacheJumpDestFlag.Name)
+	}
+	if ctx.IsSet(CacheUpperFlag.Name) {
+		cfg.UpperCache = ctx.Int(CacheUpperFlag.Name)
+	}
+	if ctx.IsSet(CacheExecutionFlag.Name) {
+		cfg.ExecutionCache = ctx.Int(CacheExecutionFlag.Name)
+	}
 	if ctx.IsSet(CacheLogSizeFlag.Name) {
 		cfg.FilterLogCacheSize = ctx.Int(CacheLogSizeFlag.Name)
 	}
@@ -2555,6 +2591,10 @@ func MakeChain(ctx *cli.Context, stack *node.Node, readonly bool) (*core.BlockCh
 		ArchiveMode:             ctx.String(GCModeFlag.Name) == "archive",
 		TrieTimeLimit:           ethconfig.Defaults.TrieTimeout,
 		SnapshotLimit:           ethconfig.Defaults.SnapshotCache,
+		CodeCacheLimit:          ctx.Int(CacheCodeFlag.Name),
+		JumpDestCacheLimit:      ctx.Int(CacheJumpDestFlag.Name),
+		UpperCacheLimit:         ctx.Int(CacheUpperFlag.Name),
+		ExecutionCacheLimit:     ctx.Int(CacheExecutionFlag.Name),
 		Preimages:               ctx.Bool(CachePreimagesFlag.Name),
 		StateScheme:             scheme,
 		StateHistory:            ctx.Uint64(StateHistoryFlag.Name),

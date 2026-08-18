@@ -530,6 +530,19 @@ func (bc *BlockChain) JumpDestCache() vm.JumpDestCache {
 	return bc.jumpDestCache
 }
 
+// JumpDestCacheStats returns the shared JUMPDEST analysis cache statistics.
+// A disabled cache reports a valid zero-valued snapshot.
+func (bc *BlockChain) JumpDestCacheStats() (JumpDestCacheStats, bool) {
+	if bc.jumpDestCache == nil {
+		return JumpDestCacheStats{}, true
+	}
+	cache, ok := bc.jumpDestCache.(interface{ CacheStats() JumpDestCacheStats })
+	if !ok {
+		return JumpDestCacheStats{}, false
+	}
+	return cache.CacheStats(), true
+}
+
 // HeaderChain returns the underlying header chain.
 func (bc *BlockChain) HeaderChain() *HeaderChain {
 	return bc.hc

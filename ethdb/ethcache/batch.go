@@ -26,7 +26,6 @@ type mutation struct {
 	kind  mutationKind
 	key   []byte
 	value []byte
-	end   []byte
 }
 
 type storeBatch struct {
@@ -43,7 +42,11 @@ func (b *storeBatch) Put(key, value []byte) error {
 	if err := b.backend.Put(key, value); err != nil {
 		return err
 	}
-	b.mutations = append(b.mutations, mutation{kind: mutationPut, key: bytes.Clone(key), value: bytes.Clone(value)})
+	mutation := mutation{kind: mutationPut, key: bytes.Clone(key)}
+	if b.store.config.WriteAdmission != WriteAdmissionInvalidate {
+		mutation.value = bytes.Clone(value)
+	}
+	b.mutations = append(b.mutations, mutation)
 	return nil
 }
 
@@ -65,7 +68,7 @@ func (b *storeBatch) DeleteRange(start, end []byte) error {
 	if err := b.backend.DeleteRange(start, end); err != nil {
 		return err
 	}
-	b.mutations = append(b.mutations, mutation{kind: mutationDeleteRange, key: bytes.Clone(start), end: bytes.Clone(end)})
+	b.mutations = append(b.mutations, mutation{kind: mutationDeleteRange})
 	return nil
 }
 
@@ -89,23 +92,56 @@ func (b *storeBatch) Write() error {
 	if err != nil {
 		b.store.metrics.batchFailure.Inc(1)
 		b.invalidateLocked()
-		b.store.metrics.updatePolicy(b.store.policy.Snapshot())
 		return err
 	}
+	b.applyMutationsLocked()
+	b.store.metrics.batchSuccess.Inc(1)
+	return nil
+}
+
+func (b *storeBatch) applyMutationsLocked() {
+	policy := b.store.policy
+	policy.mu.Lock()
+	defer policy.mu.Unlock()
+	var admissions, updates, invalidations, purges int64
 	for _, mutation := range b.mutations {
 		switch mutation.kind {
 		case mutationPut:
-			b.store.applyPutLocked(mutation.key, mutation.value)
+			lookup := string(mutation.key)
+			switch b.store.config.WriteAdmission {
+			case WriteAdmissionAll:
+				policy.putLocked(lookup, len(mutation.key), mutation.value, false, false)
+				admissions++
+			case WriteAdmissionUpdateOnly:
+				if _, ok := policy.entries[lookup]; ok {
+					policy.putLocked(lookup, len(mutation.key), mutation.value, true, false)
+					updates++
+				}
+			case WriteAdmissionInvalidate:
+				if entry, ok := policy.entries[lookup]; ok {
+					policy.removeLocked(entry, false)
+				}
+				invalidations++
+			default:
+				panic("invalid EthCache write admission mode")
+			}
 		case mutationDelete:
-			b.store.policy.Delete(mutation.key)
-			b.store.metrics.writeInvalidations.Inc(1)
+			if entry, ok := policy.entries[string(mutation.key)]; ok {
+				policy.removeLocked(entry, false)
+			}
+			invalidations++
 		case mutationDeleteRange:
-			b.store.purgeLocked()
+			policy.purgeLocked()
+			purges++
 		}
 	}
-	b.store.metrics.batchSuccess.Inc(1)
-	b.store.metrics.updatePolicy(b.store.policy.Snapshot())
-	return nil
+	if b.store.metrics.detailed {
+		b.store.metrics.writeAdmissions.Inc(admissions)
+		b.store.metrics.writeUpdates.Inc(updates)
+		b.store.metrics.writeInvalidations.Inc(invalidations)
+	}
+	b.store.metrics.fullPurges.Inc(purges)
+	policy.updateMetricsLocked()
 }
 
 func (b *storeBatch) Reset() {
@@ -135,16 +171,28 @@ func (b *storeBatch) Close() {
 }
 
 func (b *storeBatch) invalidateLocked() {
+	policy := b.store.policy
+	policy.mu.Lock()
+	defer policy.mu.Unlock()
 	for _, mutation := range b.mutations {
 		if mutation.kind == mutationDeleteRange {
-			b.store.purgeLocked()
+			policy.purgeLocked()
+			policy.updateMetricsLocked()
+			b.store.metrics.fullPurges.Inc(1)
 			return
 		}
 	}
+	var invalidations int64
 	for _, mutation := range b.mutations {
-		b.store.policy.Delete(mutation.key)
-		b.store.metrics.writeInvalidations.Inc(1)
+		if entry, ok := policy.entries[string(mutation.key)]; ok {
+			policy.removeLocked(entry, false)
+		}
+		invalidations++
 	}
+	if b.store.metrics.detailed {
+		b.store.metrics.writeInvalidations.Inc(invalidations)
+	}
+	policy.updateMetricsLocked()
 }
 
 var _ ethdb.Batch = (*storeBatch)(nil)

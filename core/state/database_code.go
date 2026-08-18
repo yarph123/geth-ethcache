@@ -42,10 +42,10 @@ type codeCache struct {
 	codeSizeCache *lru.Cache[common.Hash, int]
 }
 
-// newCodeCache initializes the contract code cache with the predefined capacity.
-func newCodeCache() *codeCache {
+// newCodeCache initializes the contract code cache with the provided capacity.
+func newCodeCache(capacity uint64) *codeCache {
 	return &codeCache{
-		codeCache:     lru.NewSizeConstrainedCache[common.Hash, []byte](codeCacheSize),
+		codeCache:     lru.NewSizeConstrainedCache[common.Hash, []byte](capacity),
 		codeSizeCache: lru.NewCache[common.Hash, int](codeSizeCacheSize),
 	}
 }
@@ -209,10 +209,27 @@ type CodeDB struct {
 
 // NewCodeDB constructs the contract code database with the provided key value store.
 func NewCodeDB(db ethdb.KeyValueStore) *CodeDB {
+	return NewCodeDBWithCache(db, codeCacheSize)
+}
+
+// NewCodeDBWithCache constructs the contract code database with an explicit
+// byte capacity for the shared clean-code cache.
+func NewCodeDBWithCache(db ethdb.KeyValueStore, capacity uint64) *CodeDB {
 	return &CodeDB{
 		db:    db,
-		cache: newCodeCache(),
+		cache: newCodeCache(capacity),
 	}
+}
+
+// CacheStats returns the shared clean-code cache occupancy and eviction stats.
+func (d *CodeDB) CacheStats() lru.SizeConstrainedCacheStats {
+	return d.cache.codeCache.Stats()
+}
+
+// ResizeCache changes the clean-code byte capacity while retaining the most
+// recently used entries that still fit.
+func (d *CodeDB) ResizeCache(capacity uint64) int {
+	return d.cache.codeCache.Resize(capacity)
 }
 
 // Reader returns the contract code reader.

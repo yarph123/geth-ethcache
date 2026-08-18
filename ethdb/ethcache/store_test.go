@@ -201,6 +201,47 @@ func TestWriteAdmissionModes(t *testing.T) {
 	}
 }
 
+func TestPolicyMetricsTrackIncrementalUpdates(t *testing.T) {
+	backend := &countingStore{KeyValueStore: memorydb.New()}
+	store := newTestStore(t, ModeServe, WriteAdmissionAll, backend)
+	defer store.Close()
+	store.metrics.detailed = true
+	store.policy.setMetrics(store.metrics)
+	assertPolicyMetrics := func() {
+		t.Helper()
+		stats := store.policy.Snapshot()
+		checks := []struct {
+			name string
+			got  int64
+			want int64
+		}{
+			{"entries", store.metrics.entries.Snapshot().Value(), int64(stats.Entries)},
+			{"payload bytes", store.metrics.payloadBytes.Snapshot().Value(), stats.PayloadBytes},
+			{"accounted bytes", store.metrics.accountedBytes.Snapshot().Value(), stats.AccountedBytes},
+			{"capacity bytes", store.metrics.capacityBytes.Snapshot().Value(), stats.CapacityBytes},
+			{"promotions", store.metrics.promotions.Snapshot().Value(), int64(stats.Promotions)},
+			{"evictions", store.metrics.evictions.Snapshot().Value(), int64(stats.Evictions)},
+			{"evicted bytes", store.metrics.evictedBytes.Snapshot().Value(), stats.EvictedBytes},
+			{"oversized bypass", store.metrics.oversizedBypass.Snapshot().Value(), int64(stats.OversizedBypass)},
+		}
+		for _, check := range checks {
+			if check.got != check.want {
+				t.Errorf("%s gauge %d, want %d", check.name, check.got, check.want)
+			}
+		}
+	}
+	assertPolicyMetrics()
+	store.policy.Put([]byte("key"), []byte("value"))
+	assertPolicyMetrics()
+	store.policy.Get([]byte("key"))
+	store.policy.Get([]byte("key"))
+	assertPolicyMetrics()
+	store.policy.Put([]byte("oversized"), make([]byte, store.config.CapacityBytes+1))
+	assertPolicyMetrics()
+	store.policy.Delete([]byte("key"))
+	assertPolicyMetrics()
+}
+
 func TestFailedDirectWritesConservativelyInvalidate(t *testing.T) {
 	t.Run("Put", func(t *testing.T) {
 		backend := &countingStore{KeyValueStore: memorydb.New()}

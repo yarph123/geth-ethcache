@@ -109,6 +109,29 @@ type Database struct {
 	writeOptions *pebble.WriteOptions
 }
 
+// CacheStats describes Pebble's block cache and write-buffer occupancy.
+type CacheStats struct {
+	BlockHits           int64
+	BlockMisses         int64
+	BlockEntries        int64
+	BlockBytes          int64
+	MemTableBytes       uint64
+	ZombieMemTableBytes uint64
+}
+
+// CacheStats returns a point-in-time snapshot of Pebble cache activity.
+func (d *Database) CacheStats() CacheStats {
+	stats := d.db.Metrics()
+	return CacheStats{
+		BlockHits:           stats.BlockCache.Hits,
+		BlockMisses:         stats.BlockCache.Misses,
+		BlockEntries:        stats.BlockCache.Count,
+		BlockBytes:          stats.BlockCache.Size,
+		MemTableBytes:       stats.MemTable.Size,
+		ZombieMemTableBytes: stats.MemTable.ZombieSize,
+	}
+}
+
 func (d *Database) onCompactionBegin(info pebble.CompactionInfo) {
 	if d.activeComp == 0 {
 		d.compStartTime = time.Now()

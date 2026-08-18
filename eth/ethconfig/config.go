@@ -67,6 +67,8 @@ var Defaults = Config{
 	TrieCleanCache:          614,
 	TrieDirtyCache:          1024,
 	SnapshotCache:           409,
+	CodeCache:               256,
+	JumpDestCache:           64,
 	TrieTimeout:             60 * time.Minute,
 	FilterLogCacheSize:      32,
 	LogQueryLimit:           1000,
@@ -157,6 +159,10 @@ type Config struct {
 	TrieDirtyCache int
 	TrieTimeout    time.Duration
 	SnapshotCache  int
+	CodeCache      int // Clean contract-code cache in MiB
+	JumpDestCache  int // JUMPDEST analysis cache in MiB; -1 disables it
+	UpperCache     int // Shared PathDB state-clean and clean-code budget in MiB; zero disables it
+	ExecutionCache int // Shared state-clean, clean-code and JUMPDEST budget in MiB; zero disables it
 	Preimages      bool
 
 	// This is the number of blocks for which logs will be cached in the filter system.
