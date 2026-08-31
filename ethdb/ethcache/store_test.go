@@ -122,8 +122,51 @@ func TestServeGetHitSkipsBackendAndCopiesValue(t *testing.T) {
 		t.Fatalf("backend gets %d, want 1", got)
 	}
 	stats := store.Stats()
-	if stats.GetHits != 1 || stats.GetMisses != 1 || stats.BackendGetAvoided != 1 {
+	if stats.GetHits != 1 || stats.GetHitBytes != int64(len("value")) || stats.GetMisses != 1 || stats.BackendGetAvoided != 1 {
 		t.Fatalf("unexpected stats: %+v", stats)
+	}
+	if stats.Policy.OperationTick != 2 {
+		t.Fatalf("Get miss plus cache hit advanced operation tick to %d, want 2", stats.Policy.OperationTick)
+	}
+}
+
+func TestStoreStatsArePerInstanceWithSharedNamespace(t *testing.T) {
+	newStore := func() (*Store, *countingStore) {
+		backend := &countingStore{KeyValueStore: memorydb.New()}
+		if err := backend.KeyValueStore.Put([]byte("key"), []byte("value")); err != nil {
+			t.Fatal(err)
+		}
+		store, err := NewStore(backend, Config{
+			Mode:           ModeServe,
+			CapacityBytes:  8 << 20,
+			Thresholds:     []uint64{1, 3},
+			WriteAdmission: WriteAdmissionAll,
+		}, "test/shared-namespace/"+t.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store, backend
+	}
+	first, firstBackend := newStore()
+	defer first.Close()
+	second, secondBackend := newStore()
+	defer second.Close()
+
+	if _, err := first.Get([]byte("key")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Get([]byte("key")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.Get([]byte("key")); err != nil {
+		t.Fatal(err)
+	}
+	firstStats, secondStats := first.Stats(), second.Stats()
+	if firstStats.GetHits != 1 || firstStats.GetHitBytes != int64(len("value")) || firstStats.GetMisses != 1 || firstStats.BackendGets != 1 || firstBackend.gets.Load() != 1 {
+		t.Fatalf("unexpected first store stats: %+v", firstStats)
+	}
+	if secondStats.GetHits != 0 || secondStats.GetHitBytes != 0 || secondStats.GetMisses != 1 || secondStats.BackendGets != 1 || secondBackend.gets.Load() != 1 {
+		t.Fatalf("second store stats include another instance: %+v", secondStats)
 	}
 }
 
@@ -290,6 +333,29 @@ func TestStoreCloseRejectsNewOperations(t *testing.T) {
 	if err := batch.Write(); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Batch.Write after Close error %v", err)
 	}
+	if err := batch.Put([]byte("late"), []byte("value")); err != nil {
+		t.Fatalf("Batch.Put after Store.Close error %v", err)
+	}
+	if size := batch.ValueSize(); size == 0 {
+		t.Fatal("Batch.ValueSize lost queued data after Store.Close")
+	}
+	if err := batch.Replay(memorydb.New()); err != nil {
+		t.Fatalf("Batch.Replay after Store.Close error %v", err)
+	}
+	batch.Reset()
+	newBatch := store.NewBatch()
+	if err := newBatch.Delete([]byte("late")); err != nil {
+		t.Fatalf("new Batch.Delete after Store.Close error %v", err)
+	}
+	if err := newBatch.Write(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("new Batch.Write after Store.Close error %v", err)
+	}
+	newSizedBatch := store.NewBatchWithSize(1)
+	if err := newSizedBatch.DeleteRange(nil, nil); err != nil {
+		t.Fatalf("new sized Batch.DeleteRange after Store.Close error %v", err)
+	}
+	newBatch.Close()
+	newSizedBatch.Close()
 	batch.Close()
 }
 

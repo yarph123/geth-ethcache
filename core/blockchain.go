@@ -199,7 +199,7 @@ type BlockChainConfig struct {
 	SnapshotLimit    int  // Memory allowance (MB) to use for caching snapshot entries in memory
 	SnapshotNoBuild  bool // Whether the background generation is allowed
 	SnapshotWait     bool // Wait for snapshot construction on startup. TODO(karalabe): This is a dirty hack for testing, nuke it
-	DisableCodeCache bool // Whether the shared clean contract-code and code-size caches are disabled
+	DisableCodeCache bool // Whether the shared clean contract-code blob cache is disabled
 
 	// HistoryPolicy defines the chain history pruning intent.
 	HistoryPolicy history.HistoryPolicy

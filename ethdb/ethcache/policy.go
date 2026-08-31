@@ -19,13 +19,13 @@ import (
 const estimatedMapOverheadBytes = int64(32)
 
 type policyEntry struct {
-	key          string
-	value        []byte
-	frequency    uint64
-	lastReadTick uint64
-	level        int
-	element      *list.Element
-	accounted    int64
+	key            string
+	value          []byte
+	frequency      uint64
+	lastAccessTick uint64
+	level          int
+	element        *list.Element
+	accounted      int64
 }
 
 var estimatedEntryMetadataBytes = int64(unsafe.Sizeof(policyEntry{})) + int64(unsafe.Sizeof(list.Element{})) + estimatedMapOverheadBytes
@@ -41,6 +41,7 @@ type PolicyStats struct {
 	EvictedBytes     int64
 	OversizedBypass  uint64
 	FrequencyCeiling uint64
+	OperationTick    uint64
 	LevelEntries     []int
 	LevelBytes       []int64
 }
@@ -57,13 +58,14 @@ type Policy struct {
 	levelEntries []int
 	levelBytes   []int64
 
-	readTick       uint64
+	operationTick  uint64
 	payloadBytes   int64
 	accountedBytes int64
 	promotions     uint64
 	evictions      uint64
 	evictedBytes   int64
 	oversized      uint64
+	metrics        *storeMetrics
 }
 
 // NewPolicy constructs a policy from a validated configuration.
@@ -92,14 +94,17 @@ func (p *Policy) Get(key []byte) ([]byte, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	p.readTick++
-	p.demoteExpiredLocked()
+	p.advanceOperationLocked()
 	entry, ok := p.entries[string(key)]
 	if !ok {
 		return nil, false
 	}
-	entry.lastReadTick = p.readTick
+	entry.lastAccessTick = p.operationTick
+	promotions := p.promotions
 	p.promoteLocked(entry)
+	if p.promotions != promotions {
+		p.updateMetricsLocked()
+	}
 	return bytes.Clone(entry.value), true
 }
 
@@ -108,12 +113,17 @@ func (p *Policy) Has(key []byte) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	p.advanceOperationLocked()
 	entry, ok := p.entries[string(key)]
 	if !ok {
 		return false
 	}
-	entry.lastReadTick = p.readTick
+	entry.lastAccessTick = p.operationTick
+	promotions := p.promotions
 	p.promoteLocked(entry)
+	if p.promotions != promotions {
+		p.updateMetricsLocked()
+	}
 	return true
 }
 
@@ -129,17 +139,21 @@ func (p *Policy) Contains(key []byte) bool {
 func (p *Policy) Put(key, value []byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.advanceOperationLocked()
 	p.putLocked(key, value, false)
+	p.updateMetricsLocked()
 }
 
 // Update updates an existing entry and reports whether the key was cached.
 func (p *Policy) Update(key, value []byte) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.advanceOperationLocked()
 	if _, ok := p.entries[string(key)]; !ok {
 		return false
 	}
 	p.putLocked(key, value, true)
+	p.updateMetricsLocked()
 	return true
 }
 
@@ -147,11 +161,13 @@ func (p *Policy) Update(key, value []byte) bool {
 func (p *Policy) Delete(key []byte) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.advanceOperationLocked()
 	entry, ok := p.entries[string(key)]
 	if !ok {
 		return false
 	}
 	p.removeLocked(entry, false)
+	p.updateMetricsLocked()
 	return true
 }
 
@@ -159,6 +175,41 @@ func (p *Policy) Delete(key []byte) bool {
 func (p *Policy) Purge() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.advanceOperationLocked()
+	p.purgeLocked()
+	p.updateMetricsLocked()
+}
+
+// admit installs a backend read result without counting a second KV operation.
+func (p *Policy) admit(key, value []byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.putLocked(key, value, false)
+	p.updateMetricsLocked()
+}
+
+// discard invalidates an entry as part of an operation already counted.
+func (p *Policy) discard(key []byte) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	entry, ok := p.entries[string(key)]
+	if !ok {
+		return false
+	}
+	p.removeLocked(entry, false)
+	p.updateMetricsLocked()
+	return true
+}
+
+// purge invalidates all entries as part of an operation already counted.
+func (p *Policy) purge() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.purgeLocked()
+	p.updateMetricsLocked()
+}
+
+func (p *Policy) purgeLocked() {
 	clear(p.entries)
 	for _, level := range p.levels {
 		level.Init()
@@ -184,10 +235,40 @@ func (p *Policy) Snapshot() PolicyStats {
 		EvictedBytes:     p.evictedBytes,
 		OversizedBypass:  p.oversized,
 		FrequencyCeiling: p.thresholds[len(p.thresholds)-1],
+		OperationTick:    p.operationTick,
 		LevelEntries:     append([]int(nil), p.levelEntries...),
 		LevelBytes:       append([]int64(nil), p.levelBytes...),
 	}
 	return stats
+}
+
+func (p *Policy) setMetrics(metrics *storeMetrics) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.metrics = metrics
+	p.updateMetricsLocked()
+}
+
+func (p *Policy) updateMetricsLocked() {
+	if p.metrics == nil {
+		return
+	}
+	p.metrics.updatePolicy(PolicyStats{
+		Entries:         len(p.entries),
+		PayloadBytes:    p.payloadBytes,
+		AccountedBytes:  p.accountedBytes,
+		CapacityBytes:   p.capacity,
+		Promotions:      p.promotions,
+		Evictions:       p.evictions,
+		EvictedBytes:    p.evictedBytes,
+		OversizedBypass: p.oversized,
+		OperationTick:   p.operationTick,
+	})
+}
+
+func (p *Policy) advanceOperationLocked() {
+	p.operationTick++
+	p.demoteExpiredLocked()
 }
 
 func (p *Policy) putLocked(key, value []byte, updateOnly bool) {
@@ -212,18 +293,19 @@ func (p *Policy) putLocked(key, value []byte, updateOnly bool) {
 		p.levelBytes[entry.level] += delta
 		entry.value = bytes.Clone(value)
 		entry.accounted = accounted
+		entry.lastAccessTick = p.operationTick
 		p.levels[entry.level].MoveToFront(entry.element)
 		return
 	}
 	p.evictUntilLocked(accounted, nil)
 	ownedKey := strings.Clone(string(key))
 	entry = &policyEntry{
-		key:          ownedKey,
-		value:        bytes.Clone(value),
-		frequency:    1,
-		lastReadTick: p.readTick,
-		level:        0,
-		accounted:    accounted,
+		key:            ownedKey,
+		value:          bytes.Clone(value),
+		frequency:      1,
+		lastAccessTick: p.operationTick,
+		level:          0,
+		accounted:      accounted,
 	}
 	entry.element = p.levels[0].PushFront(entry)
 	p.entries[ownedKey] = entry
@@ -307,7 +389,7 @@ func (p *Policy) demoteExpiredLocked() {
 	for element := level.Back(); element != nil; {
 		previous := element.Prev()
 		entry := element.Value.(*policyEntry)
-		if p.readTick <= entry.lastReadTick || p.readTick-entry.lastReadTick <= p.level1TTL {
+		if p.operationTick <= entry.lastAccessTick || p.operationTick-entry.lastAccessTick <= p.level1TTL {
 			break
 		}
 		level.Remove(element)

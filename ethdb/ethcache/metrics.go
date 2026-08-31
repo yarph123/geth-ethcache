@@ -10,9 +10,26 @@ package ethcache
 
 import (
 	"strings"
+	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/metrics"
 )
+
+type storeCounter struct {
+	local    atomic.Int64
+	exported *metrics.Counter
+}
+
+func (c *storeCounter) Inc(value int64) {
+	c.local.Add(value)
+	if c.exported != nil {
+		c.exported.Inc(value)
+	}
+}
+
+func (c *storeCounter) Count() int64 {
+	return c.local.Load()
+}
 
 type categoryMetrics struct {
 	requests  *metrics.Counter
@@ -21,29 +38,31 @@ type categoryMetrics struct {
 }
 
 type storeMetrics struct {
-	getHits                *metrics.Counter
-	getMisses              *metrics.Counter
-	hasHits                *metrics.Counter
-	hasMisses              *metrics.Counter
-	backendGetAvoided      *metrics.Counter
-	shadowWouldHits        *metrics.Counter
-	shadowWouldMisses      *metrics.Counter
-	shadowValueMismatch    *metrics.Counter
-	shadowNotFoundMismatch *metrics.Counter
-	shadowErrorMismatch    *metrics.Counter
-	backendGets            *metrics.Counter
-	backendHas             *metrics.Counter
-	backendGetNanos        *metrics.Counter
-	backendHasNanos        *metrics.Counter
-	puts                   *metrics.Counter
-	deletes                *metrics.Counter
-	deleteRanges           *metrics.Counter
-	writeAdmissions        *metrics.Counter
-	writeUpdates           *metrics.Counter
-	writeInvalidations     *metrics.Counter
-	batchSuccess           *metrics.Counter
-	batchFailure           *metrics.Counter
-	fullPurges             *metrics.Counter
+	detailed               bool
+	getHits                *storeCounter
+	getHitBytes            *storeCounter
+	getMisses              *storeCounter
+	hasHits                *storeCounter
+	hasMisses              *storeCounter
+	backendGetAvoided      *storeCounter
+	shadowWouldHits        *storeCounter
+	shadowWouldMisses      *storeCounter
+	shadowValueMismatch    *storeCounter
+	shadowNotFoundMismatch *storeCounter
+	shadowErrorMismatch    *storeCounter
+	backendGets            *storeCounter
+	backendHas             *storeCounter
+	backendGetNanos        *storeCounter
+	backendHasNanos        *storeCounter
+	puts                   *storeCounter
+	deletes                *storeCounter
+	deleteRanges           *storeCounter
+	writeAdmissions        *storeCounter
+	writeUpdates           *storeCounter
+	writeInvalidations     *storeCounter
+	batchSuccess           *storeCounter
+	batchFailure           *storeCounter
+	fullPurges             *storeCounter
 	entries                *metrics.Gauge
 	payloadBytes           *metrics.Gauge
 	accountedBytes         *metrics.Gauge
@@ -55,20 +74,29 @@ type storeMetrics struct {
 	categories             map[keyCategory]categoryMetrics
 }
 
-func newStoreMetrics(namespace string) *storeMetrics {
+func newStoreMetrics(namespace string, detailed bool) *storeMetrics {
 	prefix := strings.TrimSuffix(namespace, "/")
 	if prefix != "" {
 		prefix += "/"
 	}
 	prefix += "ethcache/"
-	counter := func(name string) *metrics.Counter {
-		return metrics.GetOrRegisterCounter(prefix+name, nil)
+	counter := func(name string) *storeCounter {
+		counter := new(storeCounter)
+		if detailed {
+			counter.exported = metrics.GetOrRegisterCounter(prefix+name, nil)
+		}
+		return counter
 	}
 	gauge := func(name string) *metrics.Gauge {
+		if !detailed {
+			return nil
+		}
 		return metrics.GetOrRegisterGauge(prefix+name, nil)
 	}
 	m := &storeMetrics{
+		detailed:               detailed,
 		getHits:                counter("get/hit"),
+		getHitBytes:            counter("get/hit-bytes"),
 		getMisses:              counter("get/miss"),
 		hasHits:                counter("has/hit"),
 		hasMisses:              counter("has/miss"),
@@ -101,18 +129,23 @@ func newStoreMetrics(namespace string) *storeMetrics {
 		oversizedBypass:        gauge("policy/oversized-bypass"),
 		categories:             make(map[keyCategory]categoryMetrics, len(keyCategories)),
 	}
-	for _, category := range keyCategories {
-		base := "category/" + string(category) + "/"
-		m.categories[category] = categoryMetrics{
-			requests:  counter(base + "request"),
-			serveHits: counter(base + "serve-hit"),
-			wouldHits: counter(base + "would-hit"),
+	if detailed {
+		for _, category := range keyCategories {
+			base := prefix + "category/" + string(category) + "/"
+			m.categories[category] = categoryMetrics{
+				requests:  metrics.GetOrRegisterCounter(base+"request", nil),
+				serveHits: metrics.GetOrRegisterCounter(base+"serve-hit", nil),
+				wouldHits: metrics.GetOrRegisterCounter(base+"would-hit", nil),
+			}
 		}
 	}
 	return m
 }
 
 func (m *storeMetrics) updatePolicy(stats PolicyStats) {
+	if !m.detailed {
+		return
+	}
 	m.entries.Update(int64(stats.Entries))
 	m.payloadBytes.Update(stats.PayloadBytes)
 	m.accountedBytes.Update(stats.AccountedBytes)
@@ -123,14 +156,25 @@ func (m *storeMetrics) updatePolicy(stats PolicyStats) {
 	m.oversizedBypass.Update(int64(stats.OversizedBypass))
 }
 
-func (m *storeMetrics) request(category keyCategory) {
+func (m *storeMetrics) request(key []byte) keyCategory {
+	if !m.detailed {
+		return categoryOther
+	}
+	category := classifyKey(key)
 	m.categories[category].requests.Inc(1)
+	return category
 }
 
 func (m *storeMetrics) serveHit(category keyCategory) {
+	if !m.detailed {
+		return
+	}
 	m.categories[category].serveHits.Inc(1)
 }
 
 func (m *storeMetrics) wouldHit(category keyCategory) {
+	if !m.detailed {
+		return
+	}
 	m.categories[category].wouldHits.Inc(1)
 }

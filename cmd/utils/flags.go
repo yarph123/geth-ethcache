@@ -539,7 +539,7 @@ var (
 	}
 	EthCacheReplaceUpperFlag = &cli.BoolFlag{
 		Name:     "cache.ethcache.replace-upper",
-		Usage:    "Replace PathDB clean trie/state and contract-code caches with an equally sized EthCache (serve mode only)",
+		Usage:    "Replace PathDB clean trie/state and contract-code blob caches with an equally sized EthCache (serve mode only)",
 		Category: flags.PerfCategory,
 	}
 	EthCacheThresholdsFlag = &cli.StringFlag{
@@ -550,7 +550,7 @@ var (
 	}
 	EthCacheTTLFlag = &cli.Uint64Flag{
 		Name:     "cache.ethcache.ttl",
-		Usage:    "Level-1 EthCache demotion TTL measured in Get operations (0 disables)",
+		Usage:    "Level-1 EthCache demotion TTL measured in KV operations (0 disables)",
 		Value:    0,
 		Category: flags.PerfCategory,
 	}

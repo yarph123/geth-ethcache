@@ -13,19 +13,20 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb/ethcache"
 )
 
-func TestCodeDBWithDisabledCache(t *testing.T) {
+func TestCodeDBWithDisabledBlobCachePreservesSizeCache(t *testing.T) {
 	db := NewCodeDBWithCache(rawdb.NewMemoryDatabase(), 0)
 	hash := common.Hash{1}
-	db.cache.Put(hash, []byte("code"))
+	code := []byte("code")
+	db.cache.Put(hash, code)
 	if _, ok := db.cache.Get(hash); ok {
-		t.Fatal("disabled code cache retained code")
+		t.Fatal("disabled code blob cache retained code")
 	}
-	if _, ok := db.cache.GetSize(hash); ok {
-		t.Fatal("disabled code-size cache retained size")
+	if size, ok := db.cache.GetSize(hash); !ok || size != len(code) {
+		t.Fatalf("code-size cache returned size %d, found %v", size, ok)
 	}
 }
 
-func TestDisabledCodeCacheUsesEthCache(t *testing.T) {
+func TestDisabledCodeBlobCacheUsesEthCache(t *testing.T) {
 	backend := rawdb.NewMemoryDatabase()
 	code := []byte{0x60, 0x00, 0x56}
 	hash := crypto.Keccak256Hash(code)
@@ -49,5 +50,12 @@ func TestDisabledCodeCacheUsesEthCache(t *testing.T) {
 	stats := store.Stats()
 	if stats.BackendGets != 1 || stats.GetMisses != 1 || stats.GetHits != 1 {
 		t.Fatalf("unexpected EthCache stats: %+v", stats)
+	}
+	if size := reader.CodeSize(common.Address{}, hash); size != len(code) {
+		t.Fatalf("CodeSize returned %d, want %d", size, len(code))
+	}
+	afterSize := store.Stats()
+	if afterSize.BackendGets != stats.BackendGets || afterSize.GetHits != stats.GetHits || afterSize.GetMisses != stats.GetMisses {
+		t.Fatalf("CodeSize accessed EthCache despite cached size: before=%+v after=%+v", stats, afterSize)
 	}
 }

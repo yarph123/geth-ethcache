@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb"
+	gethmetrics "github.com/ethereum/go-ethereum/metrics"
 )
 
 var (
@@ -35,12 +36,14 @@ type Store struct {
 
 	coherenceMu sync.RWMutex
 	closed      bool
+	writeEpoch  uint64
 }
 
 // StoreStats is a snapshot of the most important first-layer counters.
 type StoreStats struct {
 	Policy                 PolicyStats
 	GetHits                int64
+	GetHitBytes            int64
 	GetMisses              int64
 	HasHits                int64
 	HasMisses              int64
@@ -73,13 +76,16 @@ func NewStore(backend ethdb.KeyValueStore, config Config, metricsNamespace strin
 	if err != nil {
 		return nil, err
 	}
+	storeMetrics := newStoreMetrics(metricsNamespace, gethmetrics.Enabled())
 	store := &Store{
 		backend: backend,
 		policy:  policy,
 		config:  config,
-		metrics: newStoreMetrics(metricsNamespace),
+		metrics: storeMetrics,
 	}
-	store.metrics.updatePolicy(policy.Snapshot())
+	if storeMetrics.detailed {
+		policy.setMetrics(storeMetrics)
+	}
 	return store, nil
 }
 
@@ -90,10 +96,8 @@ func (s *Store) Has(key []byte) (bool, error) {
 	if s.closed {
 		return false, ErrClosed
 	}
-	category := classifyKey(key)
-	s.metrics.request(category)
+	category := s.metrics.request(key)
 	cached := s.policy.Has(key)
-	s.metrics.updatePolicy(s.policy.Snapshot())
 	if s.config.Mode == ModeServe && cached {
 		s.metrics.hasHits.Inc(1)
 		s.metrics.serveHit(category)
@@ -107,10 +111,15 @@ func (s *Store) Has(key []byte) (bool, error) {
 			s.metrics.shadowWouldMisses.Inc(1)
 		}
 	}
-	start := time.Now()
+	var start time.Time
+	if s.metrics.detailed {
+		start = time.Now()
+	}
 	has, err := s.backend.Has(key)
 	s.metrics.backendHas.Inc(1)
-	s.metrics.backendHasNanos.Inc(time.Since(start).Nanoseconds())
+	if s.metrics.detailed {
+		s.metrics.backendHasNanos.Inc(time.Since(start).Nanoseconds())
+	}
 	if s.config.Mode == ModeServe {
 		s.metrics.hasMisses.Inc(1)
 	}
@@ -120,8 +129,7 @@ func (s *Store) Has(key []byte) (bool, error) {
 		} else {
 			s.recordShadowError(err)
 		}
-		s.policy.Delete(key)
-		s.metrics.updatePolicy(s.policy.Snapshot())
+		s.policy.discard(key)
 	}
 	return has, err
 }
@@ -133,12 +141,11 @@ func (s *Store) Get(key []byte) ([]byte, error) {
 	if s.closed {
 		return nil, ErrClosed
 	}
-	category := classifyKey(key)
-	s.metrics.request(category)
+	category := s.metrics.request(key)
 	cachedValue, cached := s.policy.Get(key)
-	s.metrics.updatePolicy(s.policy.Snapshot())
 	if s.config.Mode == ModeServe && cached {
 		s.metrics.getHits.Inc(1)
+		s.metrics.getHitBytes.Inc(int64(len(cachedValue)))
 		s.metrics.backendGetAvoided.Inc(1)
 		s.metrics.serveHit(category)
 		return cachedValue, nil
@@ -151,15 +158,19 @@ func (s *Store) Get(key []byte) ([]byte, error) {
 			s.metrics.shadowWouldMisses.Inc(1)
 		}
 	}
-	start := time.Now()
+	var start time.Time
+	if s.metrics.detailed {
+		start = time.Now()
+	}
 	value, err := s.backend.Get(key)
 	s.metrics.backendGets.Inc(1)
-	s.metrics.backendGetNanos.Inc(time.Since(start).Nanoseconds())
+	if s.metrics.detailed {
+		s.metrics.backendGetNanos.Inc(time.Since(start).Nanoseconds())
+	}
 	if err != nil {
 		if s.config.Mode == ModeShadow && cached {
 			s.recordShadowError(err)
-			s.policy.Delete(key)
-			s.metrics.updatePolicy(s.policy.Snapshot())
+			s.policy.discard(key)
 		}
 		if s.config.Mode == ModeServe {
 			s.metrics.getMisses.Inc(1)
@@ -169,15 +180,14 @@ func (s *Store) Get(key []byte) ([]byte, error) {
 	if s.config.Mode == ModeShadow {
 		if cached && !bytes.Equal(cachedValue, value) {
 			s.metrics.shadowValueMismatch.Inc(1)
-			s.policy.Put(key, value)
+			s.policy.admit(key, value)
 		} else if !cached {
-			s.policy.Put(key, value)
+			s.policy.admit(key, value)
 		}
 	} else {
 		s.metrics.getMisses.Inc(1)
-		s.policy.Put(key, value)
+		s.policy.admit(key, value)
 	}
-	s.metrics.updatePolicy(s.policy.Snapshot())
 	return value, nil
 }
 
@@ -188,15 +198,19 @@ func (s *Store) Put(key, value []byte) error {
 	if s.closed {
 		return ErrClosed
 	}
-	s.metrics.puts.Inc(1)
+	if s.metrics.detailed {
+		s.metrics.puts.Inc(1)
+	}
 	err := s.backend.Put(key, value)
 	if err != nil {
 		s.policy.Delete(key)
-		s.metrics.writeInvalidations.Inc(1)
+		if s.metrics.detailed {
+			s.metrics.writeInvalidations.Inc(1)
+		}
 	} else {
 		s.applyPutLocked(key, value)
 	}
-	s.metrics.updatePolicy(s.policy.Snapshot())
+	s.writeEpoch++
 	return err
 }
 
@@ -207,11 +221,15 @@ func (s *Store) Delete(key []byte) error {
 	if s.closed {
 		return ErrClosed
 	}
-	s.metrics.deletes.Inc(1)
+	if s.metrics.detailed {
+		s.metrics.deletes.Inc(1)
+	}
 	err := s.backend.Delete(key)
 	s.policy.Delete(key)
-	s.metrics.writeInvalidations.Inc(1)
-	s.metrics.updatePolicy(s.policy.Snapshot())
+	if s.metrics.detailed {
+		s.metrics.writeInvalidations.Inc(1)
+	}
+	s.writeEpoch++
 	return err
 }
 
@@ -222,9 +240,12 @@ func (s *Store) DeleteRange(start, end []byte) error {
 	if s.closed {
 		return ErrClosed
 	}
-	s.metrics.deleteRanges.Inc(1)
+	if s.metrics.detailed {
+		s.metrics.deleteRanges.Inc(1)
+	}
 	err := s.backend.DeleteRange(start, end)
-	s.purgeLocked()
+	s.purgeLocked(true)
+	s.writeEpoch++
 	return err
 }
 
@@ -272,6 +293,9 @@ func (s *Store) NewIterator(prefix, start []byte) ethdb.Iterator {
 func (s *Store) NewBatch() ethdb.Batch {
 	s.coherenceMu.RLock()
 	defer s.coherenceMu.RUnlock()
+	if s.closed {
+		return &storeBatch{store: s}
+	}
 	return &storeBatch{store: s, backend: s.backend.NewBatch()}
 }
 
@@ -279,6 +303,9 @@ func (s *Store) NewBatch() ethdb.Batch {
 func (s *Store) NewBatchWithSize(size int) ethdb.Batch {
 	s.coherenceMu.RLock()
 	defer s.coherenceMu.RUnlock()
+	if s.closed {
+		return &storeBatch{store: s}
+	}
 	return &storeBatch{store: s, backend: s.backend.NewBatchWithSize(size)}
 }
 
@@ -290,7 +317,7 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
-	s.purgeLocked()
+	s.purgeLocked(false)
 	return s.backend.Close()
 }
 
@@ -298,21 +325,22 @@ func (s *Store) Close() error {
 func (s *Store) Stats() StoreStats {
 	return StoreStats{
 		Policy:                 s.policy.Snapshot(),
-		GetHits:                s.metrics.getHits.Snapshot().Count(),
-		GetMisses:              s.metrics.getMisses.Snapshot().Count(),
-		HasHits:                s.metrics.hasHits.Snapshot().Count(),
-		HasMisses:              s.metrics.hasMisses.Snapshot().Count(),
-		BackendGetAvoided:      s.metrics.backendGetAvoided.Snapshot().Count(),
-		ShadowWouldHits:        s.metrics.shadowWouldHits.Snapshot().Count(),
-		ShadowWouldMisses:      s.metrics.shadowWouldMisses.Snapshot().Count(),
-		ShadowValueMismatch:    s.metrics.shadowValueMismatch.Snapshot().Count(),
-		ShadowNotFoundMismatch: s.metrics.shadowNotFoundMismatch.Snapshot().Count(),
-		ShadowErrorMismatch:    s.metrics.shadowErrorMismatch.Snapshot().Count(),
-		BackendGets:            s.metrics.backendGets.Snapshot().Count(),
-		BackendHas:             s.metrics.backendHas.Snapshot().Count(),
-		BatchSuccess:           s.metrics.batchSuccess.Snapshot().Count(),
-		BatchFailure:           s.metrics.batchFailure.Snapshot().Count(),
-		FullPurges:             s.metrics.fullPurges.Snapshot().Count(),
+		GetHits:                s.metrics.getHits.Count(),
+		GetHitBytes:            s.metrics.getHitBytes.Count(),
+		GetMisses:              s.metrics.getMisses.Count(),
+		HasHits:                s.metrics.hasHits.Count(),
+		HasMisses:              s.metrics.hasMisses.Count(),
+		BackendGetAvoided:      s.metrics.backendGetAvoided.Count(),
+		ShadowWouldHits:        s.metrics.shadowWouldHits.Count(),
+		ShadowWouldMisses:      s.metrics.shadowWouldMisses.Count(),
+		ShadowValueMismatch:    s.metrics.shadowValueMismatch.Count(),
+		ShadowNotFoundMismatch: s.metrics.shadowNotFoundMismatch.Count(),
+		ShadowErrorMismatch:    s.metrics.shadowErrorMismatch.Count(),
+		BackendGets:            s.metrics.backendGets.Count(),
+		BackendHas:             s.metrics.backendHas.Count(),
+		BatchSuccess:           s.metrics.batchSuccess.Count(),
+		BatchFailure:           s.metrics.batchFailure.Count(),
+		FullPurges:             s.metrics.fullPurges.Count(),
 	}
 }
 
@@ -320,23 +348,32 @@ func (s *Store) applyPutLocked(key, value []byte) {
 	switch s.config.WriteAdmission {
 	case WriteAdmissionAll:
 		s.policy.Put(key, value)
-		s.metrics.writeAdmissions.Inc(1)
+		if s.metrics.detailed {
+			s.metrics.writeAdmissions.Inc(1)
+		}
 	case WriteAdmissionUpdateOnly:
 		if s.policy.Update(key, value) {
-			s.metrics.writeUpdates.Inc(1)
+			if s.metrics.detailed {
+				s.metrics.writeUpdates.Inc(1)
+			}
 		}
 	case WriteAdmissionInvalidate:
 		s.policy.Delete(key)
-		s.metrics.writeInvalidations.Inc(1)
+		if s.metrics.detailed {
+			s.metrics.writeInvalidations.Inc(1)
+		}
 	default:
 		panic(fmt.Sprintf("invalid write admission mode %q", s.config.WriteAdmission))
 	}
 }
 
-func (s *Store) purgeLocked() {
-	s.policy.Purge()
+func (s *Store) purgeLocked(countOperation bool) {
+	if countOperation {
+		s.policy.Purge()
+	} else {
+		s.policy.purge()
+	}
 	s.metrics.fullPurges.Inc(1)
-	s.metrics.updatePolicy(s.policy.Snapshot())
 }
 
 func (s *Store) recordShadowError(err error) {

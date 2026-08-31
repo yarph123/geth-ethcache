@@ -88,6 +88,122 @@ func TestPolicyTTLAndOversizedUpdate(t *testing.T) {
 	}
 }
 
+func TestPolicyOperationClockIncludesAllKVOperations(t *testing.T) {
+	policy := newTestPolicy(t, 1<<20, 0)
+	key := []byte("key")
+
+	policy.Put(key, []byte("one"))
+	if tick := policy.Snapshot().OperationTick; tick != 1 {
+		t.Fatalf("operation tick after Put = %d, want 1", tick)
+	}
+	if !policy.Has(key) {
+		t.Fatal("Has missed cached key")
+	}
+	entry := policy.entries[string(key)]
+	if entry.frequency != 2 || entry.lastAccessTick != 2 {
+		t.Fatalf("Has left frequency=%d lastAccessTick=%d, want 2 and 2", entry.frequency, entry.lastAccessTick)
+	}
+	if policy.Has([]byte("missing")) {
+		t.Fatal("Has unexpectedly found missing key")
+	}
+	if !policy.Update(key, []byte("two")) {
+		t.Fatal("Update missed cached key")
+	}
+	entry = policy.entries[string(key)]
+	if entry.frequency != 2 || entry.lastAccessTick != 4 {
+		t.Fatalf("Update left frequency=%d lastAccessTick=%d, want 2 and 4", entry.frequency, entry.lastAccessTick)
+	}
+	if policy.Delete([]byte("missing")) {
+		t.Fatal("Delete unexpectedly removed missing key")
+	}
+	policy.Purge()
+	if tick := policy.Snapshot().OperationTick; tick != 6 {
+		t.Fatalf("operation tick after six KV operations = %d", tick)
+	}
+	policy.Contains(key)
+	if tick := policy.Snapshot().OperationTick; tick != 6 {
+		t.Fatalf("observability operation advanced tick to %d", tick)
+	}
+	if _, ok := policy.Get(key); ok {
+		t.Fatal("Get unexpectedly found purged key")
+	}
+	if tick := policy.Snapshot().OperationTick; tick != 7 {
+		t.Fatalf("operation tick after Get miss = %d, want 7", tick)
+	}
+}
+
+func TestPolicyTTLAdvancesOnNonGetOperations(t *testing.T) {
+	policy := newTestPolicy(t, 1<<20, 2)
+	policy.Put([]byte("hot"), []byte("value"))
+	policy.Get([]byte("hot"))
+	policy.Get([]byte("hot"))
+	if entry := policy.entries["hot"]; entry.level != 1 {
+		t.Fatalf("hot entry level = %d, want 1", entry.level)
+	}
+	policy.Has([]byte("missing"))
+	policy.Delete([]byte("missing"))
+	policy.Put([]byte("other"), []byte("value"))
+	if entry := policy.entries["hot"]; entry.level != 0 || entry.frequency != 2 {
+		t.Fatalf("expired entry frequency=%d level=%d, want frequency 2 in level 0", entry.frequency, entry.level)
+	}
+}
+
+func TestPolicyWriteRefreshMaintainsTTLOrder(t *testing.T) {
+	policy := newTestPolicy(t, 1<<20, 5)
+	policy.Put([]byte("b"), []byte("value"))
+	policy.Get([]byte("b"))
+	policy.Get([]byte("b"))
+	policy.Put([]byte("a"), []byte("value"))
+	policy.Get([]byte("a"))
+	policy.Get([]byte("a"))
+	policy.Put([]byte("b"), []byte("updated"))
+
+	entryB := policy.entries["b"]
+	if entryB.lastAccessTick != 7 || policy.levels[1].Front().Value.(*policyEntry) != entryB {
+		t.Fatalf("write did not refresh b: tick=%d", entryB.lastAccessTick)
+	}
+	for i := 0; i < 5; i++ {
+		policy.Get([]byte(fmt.Sprintf("miss-%d", i)))
+	}
+	if entry := policy.entries["a"]; entry.level != 0 {
+		t.Fatalf("older entry a remained in level %d", entry.level)
+	}
+	if entry := policy.entries["b"]; entry.level != 1 {
+		t.Fatalf("refreshed entry b demoted early to level %d", entry.level)
+	}
+	policy.Get([]byte("one-more-miss"))
+	if entry := policy.entries["b"]; entry.level != 0 {
+		t.Fatalf("entry b remained in level %d after TTL expiry", entry.level)
+	}
+}
+
+func TestPolicyDetailedGaugesTrackMutations(t *testing.T) {
+	policy := newTestPolicy(t, 1<<20, 0)
+	metrics := newStoreMetrics("test/"+t.Name(), true)
+	policy.setMetrics(metrics)
+	policy.Put([]byte("key"), []byte("value"))
+	policy.Get([]byte("key"))
+	policy.Get([]byte("key"))
+
+	stats := policy.Snapshot()
+	checks := []struct {
+		name  string
+		gauge int64
+		want  int64
+	}{
+		{"entries", metrics.entries.Snapshot().Value(), int64(stats.Entries)},
+		{"payload bytes", metrics.payloadBytes.Snapshot().Value(), stats.PayloadBytes},
+		{"accounted bytes", metrics.accountedBytes.Snapshot().Value(), stats.AccountedBytes},
+		{"capacity bytes", metrics.capacityBytes.Snapshot().Value(), stats.CapacityBytes},
+		{"promotions", metrics.promotions.Snapshot().Value(), int64(stats.Promotions)},
+	}
+	for _, check := range checks {
+		if check.gauge != check.want {
+			t.Errorf("%s gauge = %d, want %d", check.name, check.gauge, check.want)
+		}
+	}
+}
+
 func TestPolicyConcurrentOperations(t *testing.T) {
 	policy := newTestPolicy(t, 1<<20, 4)
 	var wg sync.WaitGroup

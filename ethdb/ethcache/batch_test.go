@@ -111,3 +111,60 @@ func TestBatchResetAndClose(t *testing.T) {
 		t.Fatalf("closed batch Put error %v", err)
 	}
 }
+
+func TestBatchRepeatedWriteHasIdempotentCacheEffects(t *testing.T) {
+	backend := &countingStore{KeyValueStore: memorydb.New()}
+	store := newTestStore(t, ModeServe, WriteAdmissionAll, backend)
+	defer store.Close()
+	batch := store.NewBatch()
+	defer batch.Close()
+	if err := batch.Put([]byte("key"), []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Write(); err != nil {
+		t.Fatal(err)
+	}
+	firstPolicy := store.policy.Snapshot()
+	firstPurges := store.Stats().FullPurges
+	if err := batch.Write(); err != nil {
+		t.Fatal(err)
+	}
+	secondStats := store.Stats()
+	if secondStats.Policy.OperationTick != firstPolicy.OperationTick || secondStats.Policy.Promotions != firstPolicy.Promotions || secondStats.Policy.Evictions != firstPolicy.Evictions {
+		t.Fatalf("repeated Write changed policy: before=%+v after=%+v", firstPolicy, secondStats.Policy)
+	}
+	if secondStats.FullPurges != firstPurges {
+		t.Fatalf("repeated Write changed purge count from %d to %d", firstPurges, secondStats.FullPurges)
+	}
+	if secondStats.BatchSuccess != 2 {
+		t.Fatalf("batch success count = %d, want 2", secondStats.BatchSuccess)
+	}
+}
+
+func TestBatchRepeatedWriteReplaysAfterInterveningWrite(t *testing.T) {
+	backend := &countingStore{KeyValueStore: memorydb.New()}
+	store := newTestStore(t, ModeServe, WriteAdmissionAll, backend)
+	defer store.Close()
+	batch := store.NewBatch()
+	defer batch.Close()
+	if err := batch.Put([]byte("key"), []byte("batch")); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put([]byte("key"), []byte("direct")); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Write(); err != nil {
+		t.Fatal(err)
+	}
+	value, err := store.Get([]byte("key"))
+	if err != nil || !bytes.Equal(value, []byte("batch")) {
+		t.Fatalf("cache after repeated batch Write = %q, %v", value, err)
+	}
+	backendValue, err := backend.KeyValueStore.Get([]byte("key"))
+	if err != nil || !bytes.Equal(backendValue, []byte("batch")) {
+		t.Fatalf("backend after repeated batch Write = %q, %v", backendValue, err)
+	}
+}
