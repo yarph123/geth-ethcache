@@ -87,10 +87,10 @@ func (b *faultBatch) Write() error {
 func newTestStore(t *testing.T, mode Mode, admission WriteAdmissionMode, backend *countingStore) *Store {
 	t.Helper()
 	store, err := NewStore(backend, Config{
-		Mode:           mode,
-		CapacityBytes:  8 << 20,
-		Thresholds:     []uint64{1, 3},
-		WriteAdmission: admission,
+		Mode:               mode,
+		CapacityBytes:      8 << 20,
+		PromotionThreshold: 3,
+		WriteAdmission:     admission,
 	}, "test/"+t.Name())
 	if err != nil {
 		t.Fatal(err)
@@ -137,10 +137,10 @@ func TestStoreStatsArePerInstanceWithSharedNamespace(t *testing.T) {
 			t.Fatal(err)
 		}
 		store, err := NewStore(backend, Config{
-			Mode:           ModeServe,
-			CapacityBytes:  8 << 20,
-			Thresholds:     []uint64{1, 3},
-			WriteAdmission: WriteAdmissionAll,
+			Mode:               ModeServe,
+			CapacityBytes:      8 << 20,
+			PromotionThreshold: 3,
+			WriteAdmission:     WriteAdmissionAll,
 		}, "test/shared-namespace/"+t.Name())
 		if err != nil {
 			t.Fatal(err)
@@ -210,6 +210,26 @@ func TestHasMissDoesNotHideGet(t *testing.T) {
 	}
 	if backend.has.Load() != 1 || backend.gets.Load() != 0 || store.policy.Contains([]byte("key")) {
 		t.Fatalf("Has miss performed hidden Get or admitted an incomplete entry")
+	}
+}
+
+func TestHasHitCountsAsKVRead(t *testing.T) {
+	backend := &countingStore{KeyValueStore: memorydb.New()}
+	store := newTestStore(t, ModeServe, WriteAdmissionAll, backend)
+	defer store.Close()
+	key := []byte("key")
+	if err := store.Put(key, []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := store.Has(key); err != nil || !has {
+		t.Fatalf("Has=%v, %v", has, err)
+	}
+	entry := store.policy.entries[string(key)]
+	if entry.frequency != 1 || entry.lastAccessTick != 2 {
+		t.Fatalf("Has hit produced frequency=%d tick=%d, want 1 and 2", entry.frequency, entry.lastAccessTick)
+	}
+	if backend.has.Load() != 0 {
+		t.Fatalf("cached Has reached backend %d times", backend.has.Load())
 	}
 }
 
@@ -364,10 +384,10 @@ func TestStoreDatabaseSuite(t *testing.T) {
 	dbtest.TestDatabaseSuite(t, func() ethdb.KeyValueStore {
 		backend := &countingStore{KeyValueStore: memorydb.New()}
 		store, err := NewStore(backend, Config{
-			Mode:           ModeServe,
-			CapacityBytes:  32 << 20,
-			Thresholds:     []uint64{1, 3},
-			WriteAdmission: WriteAdmissionAll,
+			Mode:               ModeServe,
+			CapacityBytes:      32 << 20,
+			PromotionThreshold: 3,
+			WriteAdmission:     WriteAdmissionAll,
 		}, fmt.Sprintf("test/%s/%d", t.Name(), sequence.Add(1)))
 		if err != nil {
 			t.Fatal(err)

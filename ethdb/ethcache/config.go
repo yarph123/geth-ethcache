@@ -12,8 +12,6 @@ package ethcache
 
 import (
 	"fmt"
-	"strconv"
-	"strings"
 )
 
 // Mode controls whether cached values are disabled, observed, or served.
@@ -34,13 +32,13 @@ const (
 	WriteAdmissionInvalidate WriteAdmissionMode = "invalidate"
 )
 
-var defaultThresholds = []uint64{1, 3}
+const defaultPromotionThreshold = uint64(3)
 
 // Config contains the settings for an EthCache store.
 type Config struct {
 	Mode               Mode
 	CapacityBytes      int64
-	Thresholds         []uint64
+	PromotionThreshold uint64
 	Level1TTL          uint64
 	WriteAdmission     WriteAdmissionMode
 	ReplaceUpperCaches bool
@@ -48,9 +46,9 @@ type Config struct {
 
 // DefaultConfig disables EthCache while retaining reproducible policy defaults.
 var DefaultConfig = Config{
-	Mode:           ModeDisabled,
-	Thresholds:     append([]uint64(nil), defaultThresholds...),
-	WriteAdmission: WriteAdmissionAll,
+	Mode:               ModeDisabled,
+	PromotionThreshold: defaultPromotionThreshold,
+	WriteAdmission:     WriteAdmissionAll,
 }
 
 // Enabled reports whether the configuration requests a wrapper.
@@ -112,15 +110,6 @@ func (c Config) validate(allowUnresolvedReplacement bool) error {
 	if c.ReplaceUpperCaches && mode != ModeServe {
 		return fmt.Errorf("upper-cache replacement requires serve mode")
 	}
-	thresholds := c.thresholds()
-	if thresholds[0] != 1 {
-		return fmt.Errorf("thresholds must start at 1")
-	}
-	for i := 1; i < len(thresholds); i++ {
-		if thresholds[i] <= thresholds[i-1] {
-			return fmt.Errorf("thresholds must be strictly increasing")
-		}
-	}
 	switch c.writeAdmission() {
 	case WriteAdmissionAll, WriteAdmissionUpdateOnly, WriteAdmissionInvalidate:
 	default:
@@ -129,36 +118,9 @@ func (c Config) validate(allowUnresolvedReplacement bool) error {
 	return nil
 }
 
-// ParseThresholds parses a strictly increasing comma-separated threshold list.
-func ParseThresholds(input string) ([]uint64, error) {
-	parts := strings.Split(input, ",")
-	thresholds := make([]uint64, 0, len(parts))
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			return nil, fmt.Errorf("empty threshold")
-		}
-		value, err := strconv.ParseUint(part, 10, 64)
-		if err != nil || value == 0 {
-			return nil, fmt.Errorf("invalid threshold %q", part)
-		}
-		thresholds = append(thresholds, value)
-	}
-	cfg := Config{Thresholds: thresholds}
-	if thresholds[0] != 1 {
-		return nil, fmt.Errorf("thresholds must start at 1")
-	}
-	for i := 1; i < len(cfg.Thresholds); i++ {
-		if cfg.Thresholds[i] <= cfg.Thresholds[i-1] {
-			return nil, fmt.Errorf("thresholds must be strictly increasing")
-		}
-	}
-	return thresholds, nil
-}
-
 func (c Config) normalized() Config {
 	c.Mode = c.mode()
-	c.Thresholds = append([]uint64(nil), c.thresholds()...)
+	c.PromotionThreshold = c.promotionThreshold()
 	c.WriteAdmission = c.writeAdmission()
 	return c
 }
@@ -170,11 +132,11 @@ func (c Config) mode() Mode {
 	return c.Mode
 }
 
-func (c Config) thresholds() []uint64 {
-	if len(c.Thresholds) == 0 {
-		return defaultThresholds
+func (c Config) promotionThreshold() uint64 {
+	if c.PromotionThreshold == 0 {
+		return defaultPromotionThreshold
 	}
-	return c.Thresholds
+	return c.PromotionThreshold
 }
 
 func (c Config) writeAdmission() WriteAdmissionMode {

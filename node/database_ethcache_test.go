@@ -22,10 +22,10 @@ func TestWrapKeyValueDatabaseEthCacheModes(t *testing.T) {
 	}
 
 	config := ethcache.Config{
-		Mode:           ethcache.ModeServe,
-		CapacityBytes:  1 << 20,
-		Thresholds:     []uint64{1, 3},
-		WriteAdmission: ethcache.WriteAdmissionAll,
+		Mode:               ethcache.ModeServe,
+		CapacityBytes:      1 << 20,
+		PromotionThreshold: 3,
+		WriteAdmission:     ethcache.WriteAdmissionAll,
 	}
 	wrapped, err = wrapKeyValueDatabase(backend, config, "test/node/serve")
 	if err != nil {

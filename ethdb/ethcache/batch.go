@@ -31,13 +31,11 @@ type mutation struct {
 }
 
 type storeBatch struct {
-	store        *Store
-	backend      ethdb.Batch
-	mutations    []mutation
-	valueSize    int
-	applied      int
-	appliedEpoch uint64
-	closed       bool
+	store     *Store
+	backend   ethdb.Batch
+	mutations []mutation
+	valueSize int
+	closed    bool
 }
 
 func (b *storeBatch) Put(key, value []byte) error {
@@ -117,18 +115,12 @@ func (b *storeBatch) Write() error {
 	if err != nil {
 		b.store.metrics.batchFailure.Inc(1)
 		b.invalidateLocked()
-		if len(b.mutations) > 0 {
-			b.store.writeEpoch++
-		}
-		b.applied = 0
-		b.appliedEpoch = b.store.writeEpoch
 		return err
 	}
-	start := b.applied
-	if start > len(b.mutations) || b.appliedEpoch != b.store.writeEpoch {
-		start = 0
-	}
-	for _, mutation := range b.mutations[start:] {
+	// A backend batch executes all queued mutations on every Write call. Replay
+	// all of them into the policy too, so the paper's global clock observes the
+	// same KV operation stream as the backend.
+	for _, mutation := range b.mutations {
 		switch mutation.kind {
 		case mutationPut:
 			b.store.applyPutLocked(mutation.key, mutation.value)
@@ -141,11 +133,6 @@ func (b *storeBatch) Write() error {
 			b.store.purgeLocked(true)
 		}
 	}
-	if start < len(b.mutations) {
-		b.store.writeEpoch++
-	}
-	b.applied = len(b.mutations)
-	b.appliedEpoch = b.store.writeEpoch
 	b.store.metrics.batchSuccess.Inc(1)
 	return nil
 }
@@ -155,15 +142,12 @@ func (b *storeBatch) Reset() {
 		return
 	}
 	b.store.coherenceMu.RLock()
-	epoch := b.store.writeEpoch
 	if !b.store.closed && b.backend != nil {
 		b.backend.Reset()
 	}
 	b.store.coherenceMu.RUnlock()
 	b.mutations = b.mutations[:0]
 	b.valueSize = 0
-	b.applied = 0
-	b.appliedEpoch = epoch
 }
 
 func (b *storeBatch) Replay(w ethdb.KeyValueWriter) error {

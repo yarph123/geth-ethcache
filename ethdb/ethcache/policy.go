@@ -18,6 +18,11 @@ import (
 
 const estimatedMapOverheadBytes = int64(32)
 
+const (
+	probationaryLevel = 0
+	stableLevel       = 1
+)
+
 type policyEntry struct {
 	key            string
 	value          []byte
@@ -32,31 +37,31 @@ var estimatedEntryMetadataBytes = int64(unsafe.Sizeof(policyEntry{})) + int64(un
 
 // PolicyStats is a consistent snapshot of policy occupancy and activity.
 type PolicyStats struct {
-	Entries          int
-	PayloadBytes     int64
-	AccountedBytes   int64
-	CapacityBytes    int64
-	Promotions       uint64
-	Evictions        uint64
-	EvictedBytes     int64
-	OversizedBypass  uint64
-	FrequencyCeiling uint64
-	OperationTick    uint64
-	LevelEntries     []int
-	LevelBytes       []int64
+	Entries            int
+	PayloadBytes       int64
+	AccountedBytes     int64
+	CapacityBytes      int64
+	Promotions         uint64
+	Evictions          uint64
+	EvictedBytes       int64
+	OversizedBypass    uint64
+	PromotionThreshold uint64
+	OperationTick      uint64
+	LevelEntries       []int
+	LevelBytes         []int64
 }
 
-// Policy is a byte-bounded MLFQ whose levels use LRU replacement.
+// Policy is a byte-bounded dual-tier cache whose levels use LRU replacement.
 type Policy struct {
 	mu sync.Mutex
 
-	capacity     int64
-	thresholds   []uint64
-	level1TTL    uint64
-	entries      map[string]*policyEntry
-	levels       []*list.List
-	levelEntries []int
-	levelBytes   []int64
+	capacity           int64
+	promotionThreshold uint64
+	level1TTL          uint64
+	entries            map[string]*policyEntry
+	levels             [2]*list.List
+	levelEntries       [2]int
+	levelBytes         [2]int64
 
 	operationTick  uint64
 	payloadBytes   int64
@@ -74,18 +79,13 @@ func NewPolicy(config Config) (*Policy, error) {
 		return nil, err
 	}
 	config = config.normalized()
-	levels := make([]*list.List, len(config.Thresholds))
-	for i := range levels {
-		levels[i] = list.New()
-	}
+	levels := [2]*list.List{list.New(), list.New()}
 	return &Policy{
-		capacity:     config.CapacityBytes,
-		thresholds:   config.Thresholds,
-		level1TTL:    config.Level1TTL,
-		entries:      make(map[string]*policyEntry),
-		levels:       levels,
-		levelEntries: make([]int, len(levels)),
-		levelBytes:   make([]int64, len(levels)),
+		capacity:           config.CapacityBytes,
+		promotionThreshold: config.PromotionThreshold,
+		level1TTL:          config.Level1TTL,
+		entries:            make(map[string]*policyEntry),
+		levels:             levels,
 	}, nil
 }
 
@@ -108,7 +108,7 @@ func (p *Policy) Get(key []byte) ([]byte, bool) {
 	return bytes.Clone(entry.value), true
 }
 
-// Has checks for a complete cached value and refreshes its policy position.
+// Has records an existence read. Like Get, a hit is read-frequency evidence.
 func (p *Policy) Has(key []byte) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -140,7 +140,7 @@ func (p *Policy) Put(key, value []byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.advanceOperationLocked()
-	p.putLocked(key, value, false)
+	p.putLocked(key, value, false, false)
 	p.updateMetricsLocked()
 }
 
@@ -152,7 +152,7 @@ func (p *Policy) Update(key, value []byte) bool {
 	if _, ok := p.entries[string(key)]; !ok {
 		return false
 	}
-	p.putLocked(key, value, true)
+	p.putLocked(key, value, true, false)
 	p.updateMetricsLocked()
 	return true
 }
@@ -184,7 +184,7 @@ func (p *Policy) Purge() {
 func (p *Policy) admit(key, value []byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.putLocked(key, value, false)
+	p.putLocked(key, value, false, true)
 	p.updateMetricsLocked()
 }
 
@@ -214,8 +214,8 @@ func (p *Policy) purgeLocked() {
 	for _, level := range p.levels {
 		level.Init()
 	}
-	clear(p.levelEntries)
-	clear(p.levelBytes)
+	p.levelEntries = [2]int{}
+	p.levelBytes = [2]int64{}
 	p.payloadBytes = 0
 	p.accountedBytes = 0
 }
@@ -226,18 +226,18 @@ func (p *Policy) Snapshot() PolicyStats {
 	defer p.mu.Unlock()
 
 	stats := PolicyStats{
-		Entries:          len(p.entries),
-		PayloadBytes:     p.payloadBytes,
-		AccountedBytes:   p.accountedBytes,
-		CapacityBytes:    p.capacity,
-		Promotions:       p.promotions,
-		Evictions:        p.evictions,
-		EvictedBytes:     p.evictedBytes,
-		OversizedBypass:  p.oversized,
-		FrequencyCeiling: p.thresholds[len(p.thresholds)-1],
-		OperationTick:    p.operationTick,
-		LevelEntries:     append([]int(nil), p.levelEntries...),
-		LevelBytes:       append([]int64(nil), p.levelBytes...),
+		Entries:            len(p.entries),
+		PayloadBytes:       p.payloadBytes,
+		AccountedBytes:     p.accountedBytes,
+		CapacityBytes:      p.capacity,
+		Promotions:         p.promotions,
+		Evictions:          p.evictions,
+		EvictedBytes:       p.evictedBytes,
+		OversizedBypass:    p.oversized,
+		PromotionThreshold: p.promotionThreshold,
+		OperationTick:      p.operationTick,
+		LevelEntries:       append([]int(nil), p.levelEntries[:]...),
+		LevelBytes:         append([]int64(nil), p.levelBytes[:]...),
 	}
 	return stats
 }
@@ -271,7 +271,7 @@ func (p *Policy) advanceOperationLocked() {
 	p.demoteExpiredLocked()
 }
 
-func (p *Policy) putLocked(key, value []byte, updateOnly bool) {
+func (p *Policy) putLocked(key, value []byte, updateOnly, readAdmission bool) {
 	lookup := string(key)
 	entry, exists := p.entries[lookup]
 	accounted := estimatedEntryMetadataBytes + int64(len(key)) + int64(len(value))
@@ -299,20 +299,28 @@ func (p *Policy) putLocked(key, value []byte, updateOnly bool) {
 	}
 	p.evictUntilLocked(accounted, nil)
 	ownedKey := strings.Clone(string(key))
+	frequency := uint64(0)
+	if readAdmission {
+		frequency = 1
+	}
+	level := p.levelForFrequencyLocked(frequency)
 	entry = &policyEntry{
 		key:            ownedKey,
 		value:          bytes.Clone(value),
-		frequency:      1,
+		frequency:      frequency,
 		lastAccessTick: p.operationTick,
-		level:          0,
+		level:          level,
 		accounted:      accounted,
 	}
-	entry.element = p.levels[0].PushFront(entry)
+	entry.element = p.levels[level].PushFront(entry)
 	p.entries[ownedKey] = entry
-	p.levelEntries[0]++
-	p.levelBytes[0] += accounted
+	p.levelEntries[level]++
+	p.levelBytes[level] += accounted
 	p.payloadBytes += int64(len(value))
 	p.accountedBytes += accounted
+	if level == stableLevel {
+		p.promotions++
+	}
 }
 
 func (p *Policy) evictUntilLocked(additional int64, excluded *policyEntry) {
@@ -351,8 +359,7 @@ func (p *Policy) removeLocked(entry *policyEntry, eviction bool) {
 }
 
 func (p *Policy) promoteLocked(entry *policyEntry) {
-	ceiling := p.thresholds[len(p.thresholds)-1]
-	if entry.frequency < ceiling {
+	if entry.frequency < p.promotionThreshold {
 		entry.frequency++
 	}
 	target := p.levelForFrequencyLocked(entry.frequency)
@@ -371,21 +378,17 @@ func (p *Policy) promoteLocked(entry *policyEntry) {
 }
 
 func (p *Policy) levelForFrequencyLocked(frequency uint64) int {
-	level := 0
-	for i, threshold := range p.thresholds {
-		if frequency < threshold {
-			break
-		}
-		level = i
+	if frequency >= p.promotionThreshold {
+		return stableLevel
 	}
-	return level
+	return probationaryLevel
 }
 
 func (p *Policy) demoteExpiredLocked() {
-	if p.level1TTL == 0 || len(p.levels) < 2 {
+	if p.level1TTL == 0 {
 		return
 	}
-	level := p.levels[1]
+	level := p.levels[stableLevel]
 	for element := level.Back(); element != nil; {
 		previous := element.Prev()
 		entry := element.Value.(*policyEntry)
@@ -393,13 +396,13 @@ func (p *Policy) demoteExpiredLocked() {
 			break
 		}
 		level.Remove(element)
-		p.levelEntries[1]--
-		p.levelBytes[1] -= entry.accounted
-		entry.level = 0
-		entry.frequency = p.thresholds[1] - 1
-		entry.element = p.levels[0].PushFront(entry)
-		p.levelEntries[0]++
-		p.levelBytes[0] += entry.accounted
+		p.levelEntries[stableLevel]--
+		p.levelBytes[stableLevel] -= entry.accounted
+		entry.level = probationaryLevel
+		entry.frequency = 0
+		entry.element = p.levels[probationaryLevel].PushBack(entry)
+		p.levelEntries[probationaryLevel]++
+		p.levelBytes[probationaryLevel] += entry.accounted
 		element = previous
 	}
 }

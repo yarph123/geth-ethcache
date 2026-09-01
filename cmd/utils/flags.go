@@ -542,10 +542,10 @@ var (
 		Usage:    "Replace PathDB clean trie/state and contract-code blob caches with an equally sized EthCache (serve mode only)",
 		Category: flags.PerfCategory,
 	}
-	EthCacheThresholdsFlag = &cli.StringFlag{
-		Name:     "cache.ethcache.thresholds",
-		Usage:    "Strictly increasing EthCache frequency thresholds starting at 1",
-		Value:    "1,3",
+	EthCacheThresholdFlag = &cli.Uint64Flag{
+		Name:     "cache.ethcache.threshold",
+		Usage:    "EthCache read frequency required to promote an entry from L0 to L1",
+		Value:    ethcache.DefaultConfig.PromotionThreshold,
 		Category: flags.PerfCategory,
 	}
 	EthCacheTTLFlag = &cli.Uint64Flag{
@@ -1215,7 +1215,7 @@ var (
 		EthCacheModeFlag,
 		EthCacheCapacityFlag,
 		EthCacheReplaceUpperFlag,
-		EthCacheThresholdsFlag,
+		EthCacheThresholdFlag,
 		EthCacheTTLFlag,
 		EthCacheWriteAdmissionFlag,
 	}
@@ -1813,12 +1813,12 @@ func SetEthCacheConfig(ctx *cli.Context, cfg *ethcache.Config) {
 	if ctx.IsSet(EthCacheReplaceUpperFlag.Name) {
 		cfg.ReplaceUpperCaches = ctx.Bool(EthCacheReplaceUpperFlag.Name)
 	}
-	if ctx.IsSet(EthCacheThresholdsFlag.Name) {
-		thresholds, err := ethcache.ParseThresholds(ctx.String(EthCacheThresholdsFlag.Name))
-		if err != nil {
-			Fatalf("Invalid --%s: %v", EthCacheThresholdsFlag.Name, err)
+	if ctx.IsSet(EthCacheThresholdFlag.Name) {
+		threshold := ctx.Uint64(EthCacheThresholdFlag.Name)
+		if threshold == 0 {
+			Fatalf("Invalid --%s: promotion threshold must be positive", EthCacheThresholdFlag.Name)
 		}
-		cfg.Thresholds = thresholds
+		cfg.PromotionThreshold = threshold
 	}
 	if ctx.IsSet(EthCacheTTLFlag.Name) {
 		cfg.Level1TTL = ctx.Uint64(EthCacheTTLFlag.Name)

@@ -36,7 +36,6 @@ type Store struct {
 
 	coherenceMu sync.RWMutex
 	closed      bool
-	writeEpoch  uint64
 }
 
 // StoreStats is a snapshot of the most important first-layer counters.
@@ -210,7 +209,6 @@ func (s *Store) Put(key, value []byte) error {
 	} else {
 		s.applyPutLocked(key, value)
 	}
-	s.writeEpoch++
 	return err
 }
 
@@ -229,7 +227,6 @@ func (s *Store) Delete(key []byte) error {
 	if s.metrics.detailed {
 		s.metrics.writeInvalidations.Inc(1)
 	}
-	s.writeEpoch++
 	return err
 }
 
@@ -245,7 +242,6 @@ func (s *Store) DeleteRange(start, end []byte) error {
 	}
 	err := s.backend.DeleteRange(start, end)
 	s.purgeLocked(true)
-	s.writeEpoch++
 	return err
 }
 

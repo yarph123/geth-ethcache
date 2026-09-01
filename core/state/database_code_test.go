@@ -32,10 +32,10 @@ func TestDisabledCodeBlobCacheUsesEthCache(t *testing.T) {
 	hash := crypto.Keccak256Hash(code)
 	rawdb.WriteCode(backend, hash, code)
 	config := ethcache.Config{
-		Mode:           ethcache.ModeServe,
-		CapacityBytes:  1024 * 1024,
-		Thresholds:     []uint64{1, 3},
-		WriteAdmission: ethcache.WriteAdmissionAll,
+		Mode:               ethcache.ModeServe,
+		CapacityBytes:      1024 * 1024,
+		PromotionThreshold: 3,
+		WriteAdmission:     ethcache.WriteAdmissionAll,
 	}
 	store, err := ethcache.NewStore(backend, config, "test/state/code/")
 	if err != nil {

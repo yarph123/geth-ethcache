@@ -13,11 +13,11 @@ import (
 func newTestPolicy(t *testing.T, capacity int64, ttl uint64) *Policy {
 	t.Helper()
 	policy, err := NewPolicy(Config{
-		Mode:           ModeServe,
-		CapacityBytes:  capacity,
-		Thresholds:     []uint64{1, 3},
-		Level1TTL:      ttl,
-		WriteAdmission: WriteAdmissionAll,
+		Mode:               ModeServe,
+		CapacityBytes:      capacity,
+		PromotionThreshold: 3,
+		Level1TTL:          ttl,
+		WriteAdmission:     WriteAdmissionAll,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -57,7 +57,7 @@ func TestPolicyReadFrequencyAndWriteSemantics(t *testing.T) {
 	policy.Put([]byte("key"), []byte("one"))
 	policy.Put([]byte("key"), []byte("two"))
 	entry := policy.entries["key"]
-	if entry.frequency != 1 {
+	if entry.frequency != 0 {
 		t.Fatalf("write increased read frequency to %d", entry.frequency)
 	}
 	for i := 0; i < 10; i++ {
@@ -71,16 +71,53 @@ func TestPolicyReadFrequencyAndWriteSemantics(t *testing.T) {
 	}
 }
 
+func TestPolicyReadMissAdmissionCountsRead(t *testing.T) {
+	policy := newTestPolicy(t, 1<<20, 0)
+	key := []byte("key")
+	if _, ok := policy.Get(key); ok {
+		t.Fatal("unexpected hit before admission")
+	}
+	policy.admit(key, []byte("value"))
+	entry := policy.entries[string(key)]
+	if entry.frequency != 1 || entry.level != probationaryLevel || entry.lastAccessTick != 1 {
+		t.Fatalf("read admission produced frequency=%d level=%d tick=%d", entry.frequency, entry.level, entry.lastAccessTick)
+	}
+}
+
+func TestPolicyPromotionThresholdOne(t *testing.T) {
+	policy, err := NewPolicy(Config{
+		Mode:               ModeServe,
+		CapacityBytes:      1 << 20,
+		PromotionThreshold: 1,
+		WriteAdmission:     WriteAdmissionAll,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := []byte("key")
+	policy.Get(key)
+	policy.admit(key, []byte("value"))
+	entry := policy.entries[string(key)]
+	if entry.frequency != 1 || entry.level != stableLevel {
+		t.Fatalf("N=1 read admission produced frequency=%d level=%d", entry.frequency, entry.level)
+	}
+}
+
 func TestPolicyTTLAndOversizedUpdate(t *testing.T) {
 	policy := newTestPolicy(t, 1024, 2)
 	policy.Put([]byte("hot"), []byte("v"))
 	policy.Get([]byte("hot"))
 	policy.Get([]byte("hot"))
+	policy.Get([]byte("hot"))
 	for i := 0; i < 4; i++ {
 		policy.Get([]byte(fmt.Sprintf("miss-%d", i)))
 	}
-	if entry := policy.entries["hot"]; entry.level != 0 || entry.frequency != 2 {
+	entry := policy.entries["hot"]
+	if entry.level != probationaryLevel || entry.frequency != 0 {
 		t.Fatalf("expired entry frequency=%d level=%d", entry.frequency, entry.level)
+	}
+	if policy.levels[probationaryLevel].Back().Value.(*policyEntry) != entry {
+		t.Fatal("expired entry was not moved to the L0 LRU tail")
 	}
 	policy.Put([]byte("hot"), make([]byte, 4096))
 	if policy.Contains([]byte("hot")) {
@@ -100,8 +137,8 @@ func TestPolicyOperationClockIncludesAllKVOperations(t *testing.T) {
 		t.Fatal("Has missed cached key")
 	}
 	entry := policy.entries[string(key)]
-	if entry.frequency != 2 || entry.lastAccessTick != 2 {
-		t.Fatalf("Has left frequency=%d lastAccessTick=%d, want 2 and 2", entry.frequency, entry.lastAccessTick)
+	if entry.frequency != 1 || entry.lastAccessTick != 2 {
+		t.Fatalf("Has left frequency=%d lastAccessTick=%d, want 1 and 2", entry.frequency, entry.lastAccessTick)
 	}
 	if policy.Has([]byte("missing")) {
 		t.Fatal("Has unexpectedly found missing key")
@@ -110,8 +147,8 @@ func TestPolicyOperationClockIncludesAllKVOperations(t *testing.T) {
 		t.Fatal("Update missed cached key")
 	}
 	entry = policy.entries[string(key)]
-	if entry.frequency != 2 || entry.lastAccessTick != 4 {
-		t.Fatalf("Update left frequency=%d lastAccessTick=%d, want 2 and 4", entry.frequency, entry.lastAccessTick)
+	if entry.frequency != 1 || entry.lastAccessTick != 4 {
+		t.Fatalf("Update left frequency=%d lastAccessTick=%d, want 1 and 4", entry.frequency, entry.lastAccessTick)
 	}
 	if policy.Delete([]byte("missing")) {
 		t.Fatal("Delete unexpectedly removed missing key")
@@ -137,14 +174,15 @@ func TestPolicyTTLAdvancesOnNonGetOperations(t *testing.T) {
 	policy.Put([]byte("hot"), []byte("value"))
 	policy.Get([]byte("hot"))
 	policy.Get([]byte("hot"))
+	policy.Get([]byte("hot"))
 	if entry := policy.entries["hot"]; entry.level != 1 {
 		t.Fatalf("hot entry level = %d, want 1", entry.level)
 	}
 	policy.Has([]byte("missing"))
 	policy.Delete([]byte("missing"))
 	policy.Put([]byte("other"), []byte("value"))
-	if entry := policy.entries["hot"]; entry.level != 0 || entry.frequency != 2 {
-		t.Fatalf("expired entry frequency=%d level=%d, want frequency 2 in level 0", entry.frequency, entry.level)
+	if entry := policy.entries["hot"]; entry.level != probationaryLevel || entry.frequency != 0 {
+		t.Fatalf("expired entry frequency=%d level=%d, want frequency 0 in level 0", entry.frequency, entry.level)
 	}
 }
 
@@ -153,13 +191,15 @@ func TestPolicyWriteRefreshMaintainsTTLOrder(t *testing.T) {
 	policy.Put([]byte("b"), []byte("value"))
 	policy.Get([]byte("b"))
 	policy.Get([]byte("b"))
+	policy.Get([]byte("b"))
 	policy.Put([]byte("a"), []byte("value"))
+	policy.Get([]byte("a"))
 	policy.Get([]byte("a"))
 	policy.Get([]byte("a"))
 	policy.Put([]byte("b"), []byte("updated"))
 
 	entryB := policy.entries["b"]
-	if entryB.lastAccessTick != 7 || policy.levels[1].Front().Value.(*policyEntry) != entryB {
+	if entryB.lastAccessTick != 9 || policy.levels[stableLevel].Front().Value.(*policyEntry) != entryB {
 		t.Fatalf("write did not refresh b: tick=%d", entryB.lastAccessTick)
 	}
 	for i := 0; i < 5; i++ {
@@ -182,6 +222,7 @@ func TestPolicyDetailedGaugesTrackMutations(t *testing.T) {
 	metrics := newStoreMetrics("test/"+t.Name(), true)
 	policy.setMetrics(metrics)
 	policy.Put([]byte("key"), []byte("value"))
+	policy.Get([]byte("key"))
 	policy.Get([]byte("key"))
 	policy.Get([]byte("key"))
 

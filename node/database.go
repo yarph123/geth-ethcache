@@ -89,7 +89,8 @@ func wrapKeyValueDatabase(kvdb ethdb.KeyValueStore, config ethcache.Config, name
 	if err != nil {
 		return kvdb, err
 	}
-	log.Info("Enabled EthCache", "mode", config.Mode, "capacity", config.CapacityBytes, "thresholds", config.Thresholds, "ttl", config.Level1TTL, "writeAdmission", config.WriteAdmission)
+	stats := store.Stats()
+	log.Info("Enabled EthCache", "mode", config.Mode, "capacity", config.CapacityBytes, "promotionThreshold", stats.Policy.PromotionThreshold, "ttl", config.Level1TTL, "writeAdmission", config.WriteAdmission)
 	return store, nil
 }
 

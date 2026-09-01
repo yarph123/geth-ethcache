@@ -112,13 +112,16 @@ func TestBatchResetAndClose(t *testing.T) {
 	}
 }
 
-func TestBatchRepeatedWriteHasIdempotentCacheEffects(t *testing.T) {
+func TestBatchRepeatedWriteAdvancesOperationClock(t *testing.T) {
 	backend := &countingStore{KeyValueStore: memorydb.New()}
 	store := newTestStore(t, ModeServe, WriteAdmissionAll, backend)
 	defer store.Close()
 	batch := store.NewBatch()
 	defer batch.Close()
 	if err := batch.Put([]byte("key"), []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Put([]byte("other"), []byte("value")); err != nil {
 		t.Fatal(err)
 	}
 	if err := batch.Write(); err != nil {
@@ -130,8 +133,11 @@ func TestBatchRepeatedWriteHasIdempotentCacheEffects(t *testing.T) {
 		t.Fatal(err)
 	}
 	secondStats := store.Stats()
-	if secondStats.Policy.OperationTick != firstPolicy.OperationTick || secondStats.Policy.Promotions != firstPolicy.Promotions || secondStats.Policy.Evictions != firstPolicy.Evictions {
-		t.Fatalf("repeated Write changed policy: before=%+v after=%+v", firstPolicy, secondStats.Policy)
+	if secondStats.Policy.OperationTick != firstPolicy.OperationTick+2 {
+		t.Fatalf("repeated Write advanced operation tick from %d to %d, want two ticks", firstPolicy.OperationTick, secondStats.Policy.OperationTick)
+	}
+	if secondStats.Policy.Promotions != firstPolicy.Promotions || secondStats.Policy.Evictions != firstPolicy.Evictions {
+		t.Fatalf("repeated write changed frequency policy: before=%+v after=%+v", firstPolicy, secondStats.Policy)
 	}
 	if secondStats.FullPurges != firstPurges {
 		t.Fatalf("repeated Write changed purge count from %d to %d", firstPurges, secondStats.FullPurges)
