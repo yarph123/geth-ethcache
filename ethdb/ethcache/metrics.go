@@ -64,10 +64,13 @@ type storeMetrics struct {
 	batchFailure           *storeCounter
 	fullPurges             *storeCounter
 	entries                *metrics.Gauge
+	keyBytes               *metrics.Gauge
 	payloadBytes           *metrics.Gauge
+	metadataBytes          *metrics.Gauge
 	accountedBytes         *metrics.Gauge
 	capacityBytes          *metrics.Gauge
 	promotions             *metrics.Gauge
+	demotions              *metrics.Gauge
 	evictions              *metrics.Gauge
 	evictedBytes           *metrics.Gauge
 	oversizedBypass        *metrics.Gauge
@@ -120,10 +123,13 @@ func newStoreMetrics(namespace string, detailed bool) *storeMetrics {
 		batchFailure:           counter("batch/failure"),
 		fullPurges:             counter("purge/full"),
 		entries:                gauge("policy/entries"),
+		keyBytes:               gauge("policy/key-bytes"),
 		payloadBytes:           gauge("policy/payload-bytes"),
+		metadataBytes:          gauge("policy/metadata-bytes"),
 		accountedBytes:         gauge("policy/accounted-bytes"),
 		capacityBytes:          gauge("policy/capacity-bytes"),
 		promotions:             gauge("policy/promotions"),
+		demotions:              gauge("policy/demotions"),
 		evictions:              gauge("policy/evictions"),
 		evictedBytes:           gauge("policy/evicted-bytes"),
 		oversizedBypass:        gauge("policy/oversized-bypass"),
@@ -147,10 +153,13 @@ func (m *storeMetrics) updatePolicy(stats PolicyStats) {
 		return
 	}
 	m.entries.Update(int64(stats.Entries))
+	m.keyBytes.Update(stats.KeyBytes)
 	m.payloadBytes.Update(stats.PayloadBytes)
+	m.metadataBytes.Update(stats.MetadataBytes)
 	m.accountedBytes.Update(stats.AccountedBytes)
 	m.capacityBytes.Update(stats.CapacityBytes)
 	m.promotions.Update(int64(stats.Promotions))
+	m.demotions.Update(int64(stats.Demotions))
 	m.evictions.Update(int64(stats.Evictions))
 	m.evictedBytes.Update(stats.EvictedBytes)
 	m.oversizedBypass.Update(int64(stats.OversizedBypass))

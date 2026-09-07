@@ -28,10 +28,13 @@ func TestConfigValidation(t *testing.T) {
 	}
 }
 
-func TestConfigDefaultsPromotionThreshold(t *testing.T) {
+func TestConfigDefaults(t *testing.T) {
 	config := Config{Mode: ModeServe, CapacityBytes: 1}.normalized()
 	if config.PromotionThreshold != 3 {
 		t.Fatalf("default promotion threshold = %d, want 3", config.PromotionThreshold)
+	}
+	if DefaultConfig.Level1TTL != 10_000_000 {
+		t.Fatalf("default L1 TTL = %d, want 10000000", DefaultConfig.Level1TTL)
 	}
 }
 

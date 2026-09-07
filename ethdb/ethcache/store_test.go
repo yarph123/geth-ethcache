@@ -340,12 +340,32 @@ func TestStoreConcurrentReadsAndWrites(t *testing.T) {
 func TestStoreCloseRejectsNewOperations(t *testing.T) {
 	backend := &countingStore{KeyValueStore: memorydb.New()}
 	store := newTestStore(t, ModeServe, WriteAdmissionAll, backend)
+	if err := store.Put([]byte("cached"), []byte("value")); err != nil {
+		t.Fatal(err)
+	}
 	batch := store.NewBatch()
 	if err := batch.Put([]byte("key"), []byte("value")); err != nil {
 		t.Fatal(err)
 	}
+	beforeClose := store.Stats()
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
+	}
+	afterClose := store.Stats()
+	if afterClose.FullPurges != beforeClose.FullPurges {
+		t.Fatalf("Close changed full purge count from %d to %d", beforeClose.FullPurges, afterClose.FullPurges)
+	}
+	if afterClose.Policy.OperationTick != beforeClose.Policy.OperationTick {
+		t.Fatalf("Close changed operation tick from %d to %d", beforeClose.Policy.OperationTick, afterClose.Policy.OperationTick)
+	}
+	if afterClose.Policy.Entries != 0 {
+		t.Fatalf("Close left %d policy entries", afterClose.Policy.Entries)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("repeated Close error %v", err)
+	}
+	if purges := store.Stats().FullPurges; purges != beforeClose.FullPurges {
+		t.Fatalf("repeated Close changed full purge count from %d to %d", beforeClose.FullPurges, purges)
 	}
 	if _, err := store.Get([]byte("key")); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Get after Close error %v", err)

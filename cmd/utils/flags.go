@@ -551,7 +551,7 @@ var (
 	EthCacheTTLFlag = &cli.Uint64Flag{
 		Name:     "cache.ethcache.ttl",
 		Usage:    "Level-1 EthCache demotion TTL measured in KV operations (0 disables)",
-		Value:    0,
+		Value:    ethcache.DefaultConfig.Level1TTL,
 		Category: flags.PerfCategory,
 	}
 	EthCacheWriteAdmissionFlag = &cli.StringFlag{

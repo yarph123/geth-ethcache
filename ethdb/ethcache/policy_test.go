@@ -44,12 +44,42 @@ func TestPolicyCopiesAndCapacity(t *testing.T) {
 	policy.Put([]byte("b"), []byte("data"))
 	policy.Put([]byte("c"), []byte("data"))
 	stats := policy.Snapshot()
+	if stats.AccountedBytes != stats.KeyBytes+stats.PayloadBytes+stats.MetadataBytes {
+		t.Fatalf("accounted bytes %d != key %d + payload %d + metadata %d", stats.AccountedBytes, stats.KeyBytes, stats.PayloadBytes, stats.MetadataBytes)
+	}
 	if stats.AccountedBytes > stats.CapacityBytes {
 		t.Fatalf("accounted bytes %d exceed capacity %d", stats.AccountedBytes, stats.CapacityBytes)
 	}
 	if stats.Evictions == 0 {
 		t.Fatal("expected an eviction")
 	}
+}
+
+func TestPolicyByteBreakdownTracksMutations(t *testing.T) {
+	policy := newTestPolicy(t, 1<<20, 0)
+	checkBreakdown := func(entries int, keyBytes, valueBytes int64) {
+		t.Helper()
+		stats := policy.Snapshot()
+		if stats.Entries != entries || stats.KeyBytes != keyBytes || stats.PayloadBytes != valueBytes {
+			t.Fatalf("entries/key/value = %d/%d/%d, want %d/%d/%d", stats.Entries, stats.KeyBytes, stats.PayloadBytes, entries, keyBytes, valueBytes)
+		}
+		if stats.MetadataBytes != int64(entries)*estimatedEntryMetadataBytes {
+			t.Fatalf("metadata bytes = %d, want %d", stats.MetadataBytes, int64(entries)*estimatedEntryMetadataBytes)
+		}
+		if stats.AccountedBytes != stats.KeyBytes+stats.PayloadBytes+stats.MetadataBytes {
+			t.Fatalf("accounted bytes %d != key %d + payload %d + metadata %d", stats.AccountedBytes, stats.KeyBytes, stats.PayloadBytes, stats.MetadataBytes)
+		}
+	}
+
+	policy.Put([]byte("a"), []byte("one"))
+	policy.Put([]byte("long"), []byte("two"))
+	checkBreakdown(2, 5, 6)
+	policy.Put([]byte("a"), []byte("expanded"))
+	checkBreakdown(2, 5, 11)
+	policy.Delete([]byte("long"))
+	checkBreakdown(1, 1, 8)
+	policy.Purge()
+	checkBreakdown(0, 0, 0)
 }
 
 func TestPolicyReadFrequencyAndWriteSemantics(t *testing.T) {
@@ -116,12 +146,72 @@ func TestPolicyTTLAndOversizedUpdate(t *testing.T) {
 	if entry.level != probationaryLevel || entry.frequency != 0 {
 		t.Fatalf("expired entry frequency=%d level=%d", entry.frequency, entry.level)
 	}
-	if policy.levels[probationaryLevel].Back().Value.(*policyEntry) != entry {
-		t.Fatal("expired entry was not moved to the L0 LRU tail")
+	if demotions := policy.Snapshot().Demotions; demotions != 1 {
+		t.Fatalf("demotions=%d, want 1", demotions)
+	}
+	if policy.levels[probationaryLevel].Front().Value.(*policyEntry) != entry {
+		t.Fatal("expired entry was not moved to the L0 MRU front")
 	}
 	policy.Put([]byte("hot"), make([]byte, 4096))
 	if policy.Contains([]byte("hot")) {
 		t.Fatal("oversized update left a stale value cached")
+	}
+}
+
+func TestPolicyDemotionResetsFrequencyAndRequiresFullRepromotion(t *testing.T) {
+	policy := newTestPolicy(t, 1<<20, 2)
+	key := []byte("hot")
+	policy.Put(key, []byte("value"))
+	for range 3 {
+		policy.Get(key)
+	}
+	for range 3 {
+		policy.Get([]byte("missing"))
+	}
+	entry := policy.entries[string(key)]
+	if entry.level != probationaryLevel || entry.frequency != 0 {
+		t.Fatalf("demoted entry frequency=%d level=%d, want frequency 0 in level 0", entry.frequency, entry.level)
+	}
+	if policy.levels[probationaryLevel].Front().Value.(*policyEntry) != entry {
+		t.Fatal("demoted entry is not at the L0 MRU front")
+	}
+	for wantFrequency := uint64(1); wantFrequency < policy.promotionThreshold; wantFrequency++ {
+		if _, ok := policy.Get(key); !ok {
+			t.Fatal("cache miss while rebuilding frequency")
+		}
+		if entry.frequency != wantFrequency || entry.level != probationaryLevel {
+			t.Fatalf("after hit %d frequency=%d level=%d, want frequency %d in level 0", wantFrequency, entry.frequency, entry.level, wantFrequency)
+		}
+	}
+	if _, ok := policy.Get(key); !ok {
+		t.Fatal("cache miss on repromotion hit")
+	}
+	if entry.frequency != policy.promotionThreshold || entry.level != stableLevel {
+		t.Fatalf("repromoted entry frequency=%d level=%d, want frequency %d in level 1", entry.frequency, entry.level, policy.promotionThreshold)
+	}
+}
+
+func TestPolicyDemotionPreservesRelativeRecency(t *testing.T) {
+	policy := newTestPolicy(t, 1<<20, 10)
+	for _, key := range []string{"older", "newer"} {
+		policy.Put([]byte(key), []byte("value"))
+		for range 3 {
+			policy.Get([]byte(key))
+		}
+	}
+	for range 11 {
+		policy.Get([]byte("missing"))
+	}
+	older := policy.entries["older"]
+	newer := policy.entries["newer"]
+	if older.level != probationaryLevel || newer.level != probationaryLevel {
+		t.Fatalf("demoted levels older=%d newer=%d, want both in level 0", older.level, newer.level)
+	}
+	if policy.levels[probationaryLevel].Front().Value.(*policyEntry) != newer {
+		t.Fatal("newer demoted entry is not ahead of older entry")
+	}
+	if policy.levels[probationaryLevel].Back().Value.(*policyEntry) != older {
+		t.Fatal("older demoted entry is not the L0 eviction candidate")
 	}
 }
 
@@ -233,10 +323,13 @@ func TestPolicyDetailedGaugesTrackMutations(t *testing.T) {
 		want  int64
 	}{
 		{"entries", metrics.entries.Snapshot().Value(), int64(stats.Entries)},
+		{"key bytes", metrics.keyBytes.Snapshot().Value(), stats.KeyBytes},
 		{"payload bytes", metrics.payloadBytes.Snapshot().Value(), stats.PayloadBytes},
+		{"metadata bytes", metrics.metadataBytes.Snapshot().Value(), stats.MetadataBytes},
 		{"accounted bytes", metrics.accountedBytes.Snapshot().Value(), stats.AccountedBytes},
 		{"capacity bytes", metrics.capacityBytes.Snapshot().Value(), stats.CapacityBytes},
 		{"promotions", metrics.promotions.Snapshot().Value(), int64(stats.Promotions)},
+		{"demotions", metrics.demotions.Snapshot().Value(), int64(stats.Demotions)},
 	}
 	for _, check := range checks {
 		if check.gauge != check.want {

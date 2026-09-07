@@ -313,7 +313,9 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
-	s.purgeLocked(false)
+	// Closing releases the in-memory policy, but it is not a runtime full-purge
+	// event and must not be included in the FullPurges metric.
+	s.policy.purge()
 	return s.backend.Close()
 }
 

@@ -32,7 +32,10 @@ const (
 	WriteAdmissionInvalidate WriteAdmissionMode = "invalidate"
 )
 
-const defaultPromotionThreshold = uint64(3)
+const (
+	defaultPromotionThreshold = uint64(3)
+	defaultLevel1TTL          = uint64(10_000_000)
+)
 
 // Config contains the settings for an EthCache store.
 type Config struct {
@@ -48,6 +51,7 @@ type Config struct {
 var DefaultConfig = Config{
 	Mode:               ModeDisabled,
 	PromotionThreshold: defaultPromotionThreshold,
+	Level1TTL:          defaultLevel1TTL,
 	WriteAdmission:     WriteAdmissionAll,
 }
 

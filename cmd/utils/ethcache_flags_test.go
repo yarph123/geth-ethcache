@@ -34,6 +34,15 @@ func TestSetEthCacheConfig(t *testing.T) {
 	}
 }
 
+func TestEthCacheFlagDefaultsMatchPolicyDefaults(t *testing.T) {
+	if EthCacheThresholdFlag.Value != ethcache.DefaultConfig.PromotionThreshold {
+		t.Fatalf("threshold flag default = %d, want %d", EthCacheThresholdFlag.Value, ethcache.DefaultConfig.PromotionThreshold)
+	}
+	if EthCacheTTLFlag.Value != ethcache.DefaultConfig.Level1TTL {
+		t.Fatalf("TTL flag default = %d, want %d", EthCacheTTLFlag.Value, ethcache.DefaultConfig.Level1TTL)
+	}
+}
+
 func TestMakeEthCacheReplacementConfig(t *testing.T) {
 	ctx := newTestContext(t, []string{
 		"--cache.ethcache.mode=serve",

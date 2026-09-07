@@ -38,10 +38,13 @@ var estimatedEntryMetadataBytes = int64(unsafe.Sizeof(policyEntry{})) + int64(un
 // PolicyStats is a consistent snapshot of policy occupancy and activity.
 type PolicyStats struct {
 	Entries            int
+	KeyBytes           int64
 	PayloadBytes       int64
+	MetadataBytes      int64
 	AccountedBytes     int64
 	CapacityBytes      int64
 	Promotions         uint64
+	Demotions          uint64
 	Evictions          uint64
 	EvictedBytes       int64
 	OversizedBypass    uint64
@@ -64,9 +67,11 @@ type Policy struct {
 	levelBytes         [2]int64
 
 	operationTick  uint64
+	keyBytes       int64
 	payloadBytes   int64
 	accountedBytes int64
 	promotions     uint64
+	demotions      uint64
 	evictions      uint64
 	evictedBytes   int64
 	oversized      uint64
@@ -216,6 +221,7 @@ func (p *Policy) purgeLocked() {
 	}
 	p.levelEntries = [2]int{}
 	p.levelBytes = [2]int64{}
+	p.keyBytes = 0
 	p.payloadBytes = 0
 	p.accountedBytes = 0
 }
@@ -227,10 +233,13 @@ func (p *Policy) Snapshot() PolicyStats {
 
 	stats := PolicyStats{
 		Entries:            len(p.entries),
+		KeyBytes:           p.keyBytes,
 		PayloadBytes:       p.payloadBytes,
+		MetadataBytes:      int64(len(p.entries)) * estimatedEntryMetadataBytes,
 		AccountedBytes:     p.accountedBytes,
 		CapacityBytes:      p.capacity,
 		Promotions:         p.promotions,
+		Demotions:          p.demotions,
 		Evictions:          p.evictions,
 		EvictedBytes:       p.evictedBytes,
 		OversizedBypass:    p.oversized,
@@ -255,10 +264,13 @@ func (p *Policy) updateMetricsLocked() {
 	}
 	p.metrics.updatePolicy(PolicyStats{
 		Entries:         len(p.entries),
+		KeyBytes:        p.keyBytes,
 		PayloadBytes:    p.payloadBytes,
+		MetadataBytes:   int64(len(p.entries)) * estimatedEntryMetadataBytes,
 		AccountedBytes:  p.accountedBytes,
 		CapacityBytes:   p.capacity,
 		Promotions:      p.promotions,
+		Demotions:       p.demotions,
 		Evictions:       p.evictions,
 		EvictedBytes:    p.evictedBytes,
 		OversizedBypass: p.oversized,
@@ -316,6 +328,7 @@ func (p *Policy) putLocked(key, value []byte, updateOnly, readAdmission bool) {
 	p.entries[ownedKey] = entry
 	p.levelEntries[level]++
 	p.levelBytes[level] += accounted
+	p.keyBytes += int64(len(key))
 	p.payloadBytes += int64(len(value))
 	p.accountedBytes += accounted
 	if level == stableLevel {
@@ -350,6 +363,7 @@ func (p *Policy) removeLocked(entry *policyEntry, eviction bool) {
 	p.levelEntries[entry.level]--
 	p.levelBytes[entry.level] -= entry.accounted
 	delete(p.entries, entry.key)
+	p.keyBytes -= int64(len(entry.key))
 	p.payloadBytes -= int64(len(entry.value))
 	p.accountedBytes -= entry.accounted
 	if eviction {
@@ -400,7 +414,11 @@ func (p *Policy) demoteExpiredLocked() {
 		p.levelBytes[stableLevel] -= entry.accounted
 		entry.level = probationaryLevel
 		entry.frequency = 0
-		entry.element = p.levels[probationaryLevel].PushBack(entry)
+		p.demotions++
+		// Expiration discards the old frequency evidence, while placing the
+		// demoted entry at the L0 front gives it one probationary residency
+		// chance. It must still earn the full promotion threshold again.
+		entry.element = p.levels[probationaryLevel].PushFront(entry)
 		p.levelEntries[probationaryLevel]++
 		p.levelBytes[probationaryLevel] += entry.accounted
 		element = previous
